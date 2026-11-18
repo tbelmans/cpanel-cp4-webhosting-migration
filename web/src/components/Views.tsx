@@ -1,0 +1,311 @@
+import { useState } from "react";
+import type { Config, Job, RetryStep, Status } from "../types";
+import { ALL_STATUSES, RETRY_STEPS } from "../types";
+import { demoHref, fmtDate, fmtScore } from "../format";
+import { JobsTable, Stop, type Column } from "./JobsTable";
+import { StatusBadge, statusLabel } from "./StatusBadge";
+import { SiteLinks } from "./SiteLinks";
+import { DnsEmailDialog, canMailDns } from "./DnsEmailDialog";
+import { canUpdateDns, useJobActions } from "./actions";
+import { useHideFinished, withoutFinished } from "./hideFinished";
+import { FINISHED_STATUSES } from "../types";
+
+type Open = (id: number) => void;
+
+const domainCol: Column = {
+  key: "domain",
+  header: "Domain",
+  render: (j) => (
+    <div>
+      <div className="strong">
+        {j.domain} <SiteLinks job={j} />
+      </div>
+      <div className="muted small">{j.cpanelUser}@{j.sourceServer}</div>
+    </div>
+  ),
+};
+const statusCol: Column = { key: "status", header: "Status", render: (j) => <StatusBadge status={j.status} /> };
+const scoreCol: Column = {
+  key: "score",
+  header: "Diff score",
+  className: "num",
+  render: (j) => {
+    const s = fmtScore(j.diffScore);
+    return <span className={s.cls}>{s.text}</span>;
+  },
+};
+
+export function AllJobsView({ onOpen }: { onOpen: Open }) {
+  const [selected, setSelected] = useState<Status[]>([]);
+  const [search, setSearch] = useState("");
+  const [hideFinished, setHideFinished] = useHideFinished();
+  const toggle = (s: Status) => setSelected((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]));
+  const columns: Column[] = [
+    domainCol,
+    { key: "client", header: "Client", render: (j) => <ClientCell job={j} /> },
+    { key: "org", header: "CP4 org", className: "num", render: (j) => j.cp4OrganisationId ?? <span className="warn-text">missing</span> },
+    statusCol,
+    { key: "step", header: "Failed step", render: (j) => j.failedStep || "—" },
+    scoreCol,
+    { key: "attempts", header: "Attempts", className: "num", render: (j) => j.attempts },
+    { key: "updated", header: "Updated", className: "nowrap", render: (j) => fmtDate(j.updatedAt) },
+  ];
+  return (
+    <div>
+      <div className="filters">
+        <input
+          type="search"
+          placeholder="Search domain, client or cPanel user…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <div className="chips">
+          {ALL_STATUSES.filter((s) => !(hideFinished && FINISHED_STATUSES.includes(s))).map((s) => (
+            <button key={s} className={`chip ${selected.includes(s) ? "chip-on" : ""}`} onClick={() => toggle(s)}>
+              {statusLabel(s)}
+            </button>
+          ))}
+          {selected.length > 0 && (
+            <button className="link" onClick={() => setSelected([])}>
+              Clear
+            </button>
+          )}
+          <label className="toggle filters-toggle" title="Leave out jobs that are live on CP4 (DNS updated or left alone)">
+            <input
+              type="checkbox"
+              checked={hideFinished}
+              onChange={(e) => {
+                setHideFinished(e.target.checked);
+                // A finished status left ticked would empty the filter, which means "all".
+                if (e.target.checked) setSelected((cur) => cur.filter((x) => !FINISHED_STATUSES.includes(x)));
+              }}
+            />
+            Hide finished
+          </label>
+        </div>
+      </div>
+      <JobsTable statuses={withoutFinished(selected, hideFinished)} search={search.trim()} columns={columns} onOpen={onOpen} empty="No jobs match. Run a discovery first?" />
+    </div>
+  );
+}
+
+export function MigratedView({ onOpen, config }: { onOpen: Open; config: Config | undefined }) {
+  const columns: Column[] = [
+    domainCol,
+    { key: "client", header: "Client ID", className: "num", render: (j) => j.clientId },
+    { key: "org", header: "CP4 org", className: "num", render: (j) => j.cp4OrganisationId ?? "—" },
+    {
+      key: "project",
+      header: "CP4 project",
+      render: (j) =>
+        j.cp4ProjectId && config?.cp4PanelUrl ? (
+          <Stop>
+            <a href={`${config.cp4PanelUrl.replace(/\/$/, "")}/apps/${j.cp4ProjectId}`} target="_blank" rel="noreferrer">
+              #{j.cp4ProjectId}
+            </a>
+          </Stop>
+        ) : (
+          j.cp4ProjectId ?? "—"
+        ),
+    },
+    { key: "ip", header: "Target IP", className: "mono", render: (j) => j.targetServerIp || "—" },
+    scoreCol,
+    { key: "done", header: "Completed", render: (j) => fmtDate(j.completedAt) },
+    {
+      key: "actions",
+      header: "",
+      render: (j) => (
+        <Stop>
+          <a className="btn" href={`https://${j.domain}`} target="_blank" rel="noreferrer">
+            Live site
+          </a>
+          {j.cp4DemoUrl && (
+            <a className="btn" href={demoHref(j.cp4DemoUrl)} target="_blank" rel="noreferrer">
+              Demo URL
+            </a>
+          )}
+        </Stop>
+      ),
+    },
+  ];
+  return <JobsTable statuses={["DNS_UPDATED", "COMPLETED_NO_DNS"]} columns={columns} onOpen={onOpen} empty="Nothing migrated yet." />;
+}
+
+function RetryControl({ job }: { job: Job }) {
+  const { retry } = useJobActions();
+  const initial: RetryStep = (RETRY_STEPS as string[]).includes(job.failedStep) ? (job.failedStep as RetryStep) : "PROVISION";
+  const [step, setStep] = useState<RetryStep>(initial);
+  return (
+    <span className="retry">
+      <select value={step} onChange={(e) => setStep(e.target.value as RetryStep)} aria-label="Step to retry">
+        {RETRY_STEPS.map((s) => (
+          <option key={s} value={s}>
+            {s}
+          </option>
+        ))}
+      </select>
+      <button onClick={() => retry.mutate({ id: job.id, step })} disabled={retry.isPending}>
+        Retry
+      </button>
+    </span>
+  );
+}
+
+export function ErrorsView({ onOpen }: { onOpen: Open }) {
+  const { approve } = useJobActions();
+  const columns: Column[] = [
+    domainCol,
+    statusCol,
+    { key: "step", header: "Failed step", render: (j) => <span className="strong">{j.failedStep || "—"}</span> },
+    {
+      key: "error",
+      header: "Error",
+      className: "wide",
+      render: (j) => (
+        <Stop>
+          <details>
+            <summary>
+              {j.errorCode && <code className="code">{j.errorCode}</code>} {firstLine(j.errorMessage || j.verificationNotes) || "—"}
+            </summary>
+            {j.errorMessage && <pre className="trace">{j.errorMessage}</pre>}
+            {j.diffPreview && (
+              <>
+                <div className="muted small">HTML diff preview</div>
+                <DiffPre text={j.diffPreview} />
+              </>
+            )}
+          </details>
+        </Stop>
+      ),
+    },
+    scoreCol,
+    {
+      key: "actions",
+      header: "",
+      render: (j) => (
+        <Stop>
+          <RetryControl job={j} />
+          {j.status === "VERIFICATION_FAILED" && (
+            <button
+              className="warn"
+              disabled={approve.isPending}
+              onClick={() => {
+                if (confirm(`Force-approve verification for ${j.domain}? The job continues to the DNS step.`)) approve.mutate(j.id);
+              }}
+            >
+              Force approve
+            </button>
+          )}
+        </Stop>
+      ),
+    },
+  ];
+  return <JobsTable statuses={["FAILED", "VERIFICATION_FAILED"]} columns={columns} onOpen={onOpen} empty="No errors. 🎉" />;
+}
+
+export function DnsView({ onOpen, config }: { onOpen: Open; config: Config | undefined }) {
+  const { dnsDone, retry, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
+  const [mailJob, setMailJob] = useState<Job | null>(null);
+  const columns: Column[] = [
+    domainCol,
+    statusCol,
+    {
+      key: "ns",
+      header: "Current nameservers",
+      render: (j) =>
+        j.nameservers?.length ? (
+          <ul className="plain mono small">
+            {j.nameservers.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        ) : (
+          "—"
+        ),
+    },
+    { key: "ip", header: "Target IP to set", className: "mono", render: (j) => j.targetServerIp || "—" },
+    { key: "client", header: "Client contact", render: (j) => <ClientCell job={j} /> },
+    {
+      key: "actions",
+      header: "",
+      render: (j) => (
+        <Stop>
+          {canMailDns(j) && (
+            <button className="primary" onClick={() => setMailJob(j)} title={j.dnsEmailSentAt ? `Sent ${fmtDate(j.dnsEmailSentAt)} to ${j.dnsEmailTo}` : "Email the customer what to change"}>
+              {j.dnsEmailSentAt ? "Email again" : "Email customer"}
+            </button>
+          )}
+          {canUpdateDns(j) && (
+            <button
+              className="primary"
+              disabled={updateDns.isPending || !!config?.dryRun}
+              title={config?.dryRun ? "Dry run is on: nothing is changed in CP4" : "Points the domain and www at the CP4 server in the CP4 DNS zone"}
+              onClick={() => confirmUpdateDns(j)}
+            >
+              Update DNS in CP4
+            </button>
+          )}
+          {j.isXeniusNs !== true && <button onClick={() => copyInstructions(j.id)}>Copy DNS instructions</button>}
+          {j.status === "VERIFIED" && !canUpdateDns(j) && (
+            <button className="primary" onClick={() => retry.mutate({ id: j.id, step: "DNS" })} disabled={retry.isPending}>
+              Run DNS step
+            </button>
+          )}
+          <button
+            disabled={dnsDone.isPending}
+            onClick={() => {
+              if (confirm(`Mark DNS for ${j.domain} as manually updated to ${j.targetServerIp || "the target IP"}?`)) dnsDone.mutate(j.id);
+            }}
+          >
+            Mark DNS updated
+          </button>
+        </Stop>
+      ),
+    },
+  ];
+  return (
+    <>
+      {mailJob && <DnsEmailDialog job={mailJob} onClose={() => setMailJob(null)} />}
+      <JobsTable
+        statuses={["DNS_MANUAL_REQUIRED", "VERIFIED"]}
+        columns={columns}
+        onOpen={onOpen}
+        empty="No DNS actions waiting."
+      />
+    </>
+  );
+}
+
+export function ClientCell({ job }: { job: Job }) {
+  return (
+    <div>
+      <div>
+        {job.clientName || "—"} <span className="muted small">#{job.clientId}</span>
+      </div>
+      {job.clientEmail && (
+        <Stop>
+          <a className="small" href={`mailto:${job.clientEmail}`}>
+            {job.clientEmail}
+          </a>
+        </Stop>
+      )}
+    </div>
+  );
+}
+
+export function DiffPre({ text }: { text: string }) {
+  return (
+    <pre className="diff">
+      {text.split("\n").map((l, i) => (
+        <span key={i} className={l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : ""}>
+          {l + "\n"}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+function firstLine(s: string): string {
+  const l = s.split("\n")[0] ?? "";
+  return l.length > 140 ? l.slice(0, 140) + "…" : l;
+}

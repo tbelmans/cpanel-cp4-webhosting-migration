@@ -1,0 +1,173 @@
+// Package rewrite puts the new database credentials into the configuration
+// files of common PHP applications.
+package rewrite
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Creds are the new database credentials.
+type Creds struct {
+	Name, User, Pass, Host string
+}
+
+// File is a configuration file this package knows, relative to the docroot.
+type File struct {
+	Path  string
+	Apply func(content string, c Creds) (string, int)
+}
+
+// Files are tried in every migrated docroot; the ones that exist are
+// rewritten.
+var Files = []File{
+	{Path: "wp-config.php", Apply: WPConfig},
+	{Path: ".env", Apply: DotEnv},
+	{Path: "configuration.php", Apply: Joomla},
+}
+
+// phpString renders s as a single-quoted PHP string literal.
+func phpString(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+}
+
+// define('DB_NAME', '...'); with either quote style and any spacing.
+func wpDefine(key string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)(define\s*\(\s*['"]` + key + `['"]\s*,\s*)(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")(\s*\)\s*;)`)
+}
+
+var wpKeys = []struct {
+	key string
+	val func(Creds) string
+}{
+	{"DB_NAME", func(c Creds) string { return c.Name }},
+	{"DB_USER", func(c Creds) string { return c.User }},
+	{"DB_PASSWORD", func(c Creds) string { return c.Pass }},
+	{"DB_HOST", func(c Creds) string { return c.Host }},
+}
+
+// WPConfig rewrites the DB_* defines of a wp-config.php. It returns the new
+// content and how many values were replaced.
+func WPConfig(content string, c Creds) (string, int) {
+	n := 0
+	for _, k := range wpKeys {
+		re := wpDefine(k.key)
+		v := phpString(k.val(c))
+		content = re.ReplaceAllStringFunc(content, func(m string) string {
+			n++
+			sub := re.FindStringSubmatch(m)
+			return sub[1] + v + sub[2]
+		})
+	}
+	return content, n
+}
+
+var envKeys = []struct {
+	keys []string
+	val  func(Creds) string
+}{
+	{[]string{"DB_DATABASE", "DB_NAME"}, func(c Creds) string { return c.Name }},
+	{[]string{"DB_USERNAME", "DB_USER"}, func(c Creds) string { return c.User }},
+	{[]string{"DB_PASSWORD", "DB_PASS"}, func(c Creds) string { return c.Pass }},
+	{[]string{"DB_HOST"}, func(c Creds) string { return c.Host }},
+}
+
+// envValue quotes a .env value when it needs it.
+func envValue(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t#\"'$\\=") {
+		return s
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`).Replace(s) + `"`
+}
+
+// DotEnv rewrites DB_* lines of a Laravel/Symfony-style .env file. A
+// DATABASE_URL is rewritten too when it is a mysql:// URL.
+func DotEnv(content string, c Creds) (string, int) {
+	n := 0
+	for _, k := range envKeys {
+		for _, key := range k.keys {
+			re := regexp.MustCompile(`(?m)^(\s*(?:export\s+)?` + key + `\s*=\s*).*$`)
+			v := envValue(k.val(c))
+			content = re.ReplaceAllStringFunc(content, func(m string) string {
+				n++
+				return re.FindStringSubmatch(m)[1] + v
+			})
+		}
+	}
+	reURL := regexp.MustCompile(`(?m)^(\s*(?:export\s+)?DATABASE_URL\s*=\s*)["']?mysql://[^\s"']*["']?\s*$`)
+	content = reURL.ReplaceAllStringFunc(content, func(m string) string {
+		n++
+		u := fmt.Sprintf("mysql://%s:%s@%s/%s", urlEsc(c.User), urlEsc(c.Pass), c.Host, urlEsc(c.Name))
+		return reURL.FindStringSubmatch(m)[1] + `"` + u + `"`
+	})
+	return content, n
+}
+
+func urlEsc(s string) string {
+	var b strings.Builder
+	for _, r := range []byte(s) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || strings.IndexByte("-._~", r) >= 0 {
+			b.WriteByte(r)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", r)
+		}
+	}
+	return b.String()
+}
+
+var joomlaKeys = []struct {
+	key string
+	val func(Creds) string
+}{
+	{"db", func(c Creds) string { return c.Name }},
+	{"user", func(c Creds) string { return c.User }},
+	{"password", func(c Creds) string { return c.Pass }},
+	{"host", func(c Creds) string { return c.Host }},
+}
+
+// Joomla rewrites the public $db/$user/$password/$host of a Joomla
+// configuration.php. Only done when the file declares class JConfig.
+func Joomla(content string, c Creds) (string, int) {
+	if !strings.Contains(content, "class JConfig") {
+		return content, 0
+	}
+	n := 0
+	for _, k := range joomlaKeys {
+		re := regexp.MustCompile(`(?m)(public\s+\$` + k.key + `\s*=\s*)(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")(\s*;)`)
+		v := phpString(k.val(c))
+		content = re.ReplaceAllStringFunc(content, func(m string) string {
+			n++
+			sub := re.FindStringSubmatch(m)
+			return sub[1] + v + sub[2]
+		})
+	}
+	return content, n
+}
+
+// WPDBName reads DB_NAME from a wp-config.php, or "".
+func WPDBName(content string) string {
+	m := regexp.MustCompile(`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]`).FindStringSubmatch(content)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// ConfiguredDBName reads the database name from whichever known config file
+// content is given (by path), or "".
+func ConfiguredDBName(path, content string) string {
+	switch path {
+	case "wp-config.php":
+		return WPDBName(content)
+	case ".env":
+		if m := regexp.MustCompile(`(?m)^\s*(?:export\s+)?DB_(?:DATABASE|NAME)\s*=\s*["']?([^"'\s]+)`).FindStringSubmatch(content); m != nil {
+			return m[1]
+		}
+	case "configuration.php":
+		if m := regexp.MustCompile(`public\s+\$db\s*=\s*['"]([^'"]+)['"]`).FindStringSubmatch(content); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}

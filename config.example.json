@@ -1,0 +1,63 @@
+{
+  "cp4": {
+    "api_url": "https://api.staging.xenius.be/v1",
+    "token": "CP4 API key (superadmin)"
+  },
+  "db": {
+    "socket": "",
+    "host": "127.0.0.1:3307",
+    "user": "xenius",
+    "password": "",
+    "name": "xenius"
+  },
+  "filter": {
+    "email_like": "%foonky%",
+    "email_domains": []
+  },
+  "migration": {
+    "dry_run": true,
+    "auto_dns": false,
+    "concurrency": 2,
+    "listen": "127.0.0.1:8080",
+    "basic_auth": { "user": "", "password": "" },
+    "cp4_panel_url": "https://my.xenius.be",
+    "state_dir": "state",
+
+    "package_type": "cosmos",
+    "package_id": 0,
+
+    "xenius_nameservers": ["ns1.xenius.be", "ns2.xenius.be", "ns2.hostedby.be", "ns3.hostedby.eu", "ns4.hostedby.eu"],
+    "xenius_ns_min": 2,
+    "resolvers": ["1.1.1.1:53", "8.8.8.8:53"],
+    "dns_ttl": 300,
+
+    "verify_threshold": 0.95,
+    "verify_timeout": "30s",
+    "verify_pages": 8,
+    "verify_assets": 40,
+    "verify_visual_pages": 3,
+    "verify_visual_threshold": 0.90,
+    "chrome_path": "",
+
+    "target_ssh": {
+      "private_key": "keys/migrator_ed25519",
+      "sshkey_id": 0
+    },
+    "cpanel_servers": {
+      "web2": { "host": "web2.xenius.be", "port": 22, "user": "root", "private_key": "keys/cpanel_root_ed25519", "sudo": false },
+      "web4": { "host": "web4.xenius.be", "port": 22, "user": "root", "private_key": "keys/cpanel_root_ed25519", "sudo": false }
+    },
+    "smtp": {
+      "host": "",
+      "port": "587",
+      "username": "",
+      "password": "",
+      "from": "support@example.be",
+      "from_name": "Xenius",
+      "reply_to": "support@example.be",
+      "bcc": "",
+      "redirect_to": ""
+    },
+    "discovery": { "query": "" }
+  }
+}

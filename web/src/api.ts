@@ -1,0 +1,93 @@
+import type { Config, DnsEmailPreview, Job, JobDetail, JobList, RetryStep, ServerSummary, Stats, Status, VisualResult } from "./types";
+
+export class ApiError extends Error {
+  constructor(message: string, public status: number) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    ...init,
+    headers: { Accept: "application/json", ...(init?.body ? { "Content-Type": "application/json" } : {}) },
+  });
+  const text = await res.text();
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    // not JSON — an error page from a proxy
+  }
+  if (!res.ok) {
+    const msg =
+      body && typeof body === "object" && "error" in body ? String((body as { error: unknown }).error) : `HTTP ${res.status}`;
+    throw new ApiError(msg, res.status);
+  }
+  return body as T;
+}
+
+const post = <T>(path: string, body?: unknown) =>
+  // Always a JSON body: the server refuses a POST without application/json
+  // (a cross-site form cannot send one).
+  request<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) });
+
+export interface JobQuery {
+  status?: Status[];
+  q?: string;
+  /** source_server; "-" for jobs without one. */
+  server?: string;
+  selected?: boolean;
+  /** Only removed jobs. */
+  removed?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export const api = {
+  config: () => request<Config>("/config"),
+  stats: () => request<Stats>("/stats"),
+  jobs: (q: JobQuery) => {
+    const p = new URLSearchParams();
+    if (q.status?.length) p.set("status", q.status.join(","));
+    if (q.q) p.set("q", q.q);
+    if (q.server) p.set("server", q.server);
+    if (q.selected !== undefined) p.set("selected", q.selected ? "1" : "0");
+    if (q.removed) p.set("removed", "1");
+    if (q.limit) p.set("limit", String(q.limit));
+    if (q.offset) p.set("offset", String(q.offset));
+    const s = p.toString();
+    return request<JobList>(`/jobs${s ? `?${s}` : ""}`);
+  },
+  servers: () => request<{ servers: ServerSummary[] }>("/servers"),
+  /** Select by ids, or every job on a server (optionally only these statuses). */
+  select: (body: { selected: boolean; ids?: number[]; server?: string; statuses?: Status[] }) =>
+    post<{ changed: number }>("/jobs/select", body),
+  /** Take jobs off the list (removed: true) or put them back. */
+  remove: (ids: number[], removed: boolean) => post<{ changed: number; skipped: number }>("/jobs/remove", { ids, removed }),
+  /** Turn "update DNS" off (skip: true) or back on for jobs. */
+  skipDns: (ids: number[], skip: boolean) => post<{ changed: number }>("/jobs/skip-dns", { ids, skip }),
+  dnsEmailPreview: (id: number, to: string, lang: string) => {
+    const p = new URLSearchParams();
+    if (to) p.set("to", to);
+    if (lang) p.set("lang", lang);
+    return request<DnsEmailPreview>(`/jobs/${id}/dns-email?${p.toString()}`);
+  },
+  sendDnsEmail: (id: number, to: string, language: string) =>
+    post<{ job: Job; sentTo: string }>(`/jobs/${id}/dns-email`, { to, language }),
+  job: (id: number) => request<JobDetail>(`/jobs/${id}`),
+  discover: () =>
+    post<{ found: number; inserted: number; updated: number; removed: number; inactiveKept: number; restored: number }>("/discover"),
+  runBatch: (body: { limit?: number; ids?: number[] }) => post<{ queued: number }>("/queue/run", body),
+  setDryRun: (enabled: boolean) => post<{ dryRun: boolean }>("/settings/dry-run", { enabled }),
+  setAutoDns: (enabled: boolean) => post<{ autoDns: boolean }>("/settings/auto-dns", { enabled }),
+  pause: () => post<{ paused: boolean }>("/queue/pause"),
+  resume: () => post<{ paused: boolean }>("/queue/resume"),
+  retry: (id: number, step?: RetryStep) => post<{ job: Job }>(`/jobs/${id}/retry`, step ? { step } : {}),
+  approve: (id: number) => post<{ job: Job }>(`/jobs/${id}/approve`),
+  dnsDone: (id: number) => post<{ job: Job }>(`/jobs/${id}/dns-done`),
+  /** Point the domain at CP4 in the CP4 zone now (Xenius nameservers only). */
+  dnsUpdate: (id: number) => post<{ job: Job }>(`/jobs/${id}/dns-update`),
+  dnsInstructions: (id: number) => request<{ text: string }>(`/jobs/${id}/dns-instructions`),
+  /** The visual check of a job (screenshots); no pages when it has not run. */
+  screens: (id: number) => request<VisualResult>(`/jobs/${id}/screens`),
+};

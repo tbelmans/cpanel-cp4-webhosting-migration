@@ -1,0 +1,1254 @@
+package worker
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"math/big"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/xenius/cpanel-migration/internal/cp4"
+	"github.com/xenius/cpanel-migration/internal/dnscheck"
+	"github.com/xenius/cpanel-migration/internal/remote"
+	"github.com/xenius/cpanel-migration/internal/rewrite"
+	"github.com/xenius/cpanel-migration/internal/source"
+	"github.com/xenius/cpanel-migration/internal/store"
+	"github.com/xenius/cpanel-migration/internal/verify"
+)
+
+// ---- shared helpers --------------------------------------------------------
+
+func (w *Worker) knownHosts() string {
+	_ = os.MkdirAll(w.cfg.Migration.StateDir, 0o700)
+	return filepath.Join(w.cfg.Migration.StateDir, "known_hosts")
+}
+
+// sourceHost finds the cPanel server that has the job's account: the one
+// the job names, or else the first configured server that has it.
+func (w *Worker) sourceHost(ctx context.Context, job *store.Job, lg *jobLog) (remote.Host, error) {
+	if !source.ValidUser(job.CPanelUser) {
+		return remote.Host{}, fail(store.CodeInvalidInput, "invalid cPanel user %q", job.CPanelUser)
+	}
+	try := func(name string) (remote.Host, bool, error) {
+		s, ok := w.cfg.Migration.CPanelServers[name]
+		if !ok {
+			return remote.Host{}, false, fmt.Errorf("source server %q is not in migration.cpanel_servers", name)
+		}
+		h := remote.Host{Addr: s.Host, Port: s.Port, User: s.User, KeyFile: s.PrivateKey, KnownHosts: w.knownHosts(), Sudo: s.Sudo}
+		has, err := source.HasAccount(ctx, h, job.CPanelUser)
+		return h, has, err
+	}
+	if job.SourceServer != "" {
+		h, has, err := try(job.SourceServer)
+		if err != nil {
+			return h, fail(store.CodeNoSource, "%v", err)
+		}
+		if !has {
+			return h, fail(store.CodeNoSource, "account %s not found on %s", job.CPanelUser, job.SourceServer)
+		}
+		return h, nil
+	}
+	names := make([]string, 0, len(w.cfg.Migration.CPanelServers))
+	for n := range w.cfg.Migration.CPanelServers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		h, has, err := try(n)
+		if err != nil {
+			lg.Warn("probe %s: %v", n, err)
+			continue
+		}
+		if has {
+			job.SourceServer = n
+			lg.Info("account %s found on %s", job.CPanelUser, n)
+			return h, nil
+		}
+	}
+	return remote.Host{}, fail(store.CodeNoSource, "account %s not found on any configured cPanel server", job.CPanelUser)
+}
+
+func (w *Worker) targetHost(job *store.Job) remote.Host {
+	return remote.Host{
+		Addr: job.TargetServerIP, Port: 22, User: job.Target.SSHUser,
+		KeyFile: w.cfg.Migration.TargetSSH.PrivateKey, KnownHosts: w.knownHosts(),
+	}
+}
+
+func (w *Worker) sharedPackageID(ctx context.Context) (int, error) {
+	if w.cfg.Migration.PackageID != 0 {
+		return w.cfg.Migration.PackageID, nil
+	}
+	w.packageMu.Lock()
+	defer w.packageMu.Unlock()
+	if w.packageID == 0 {
+		id, err := w.cp4.SharedPackageID(ctx, w.cfg.Migration.PackageType)
+		if err != nil {
+			return 0, err
+		}
+		w.packageID = id
+	}
+	return w.packageID, nil
+}
+
+// waitComponent polls a component until CP4 reports it "ok".
+func (w *Worker) waitComponent(ctx context.Context, appID, compID int, timeout time.Duration) (*cp4.Component, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		c, err := w.cp4.Component(ctx, appID, compID)
+		if err == nil && c.Status == "ok" {
+			return c, nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return nil, err
+			}
+			return c, fmt.Errorf("component %d still %q after %s", compID, c.Status, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func password() string {
+	const lower, upper, digits = "abcdefghijkmnpqrstuvwxyz", "ABCDEFGHJKLMNPQRSTUVWXYZ", "23456789"
+	all := lower + upper + digits
+	pick := func(set string) byte {
+		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		return set[n.Int64()]
+	}
+	b := []byte{pick(lower), pick(upper), pick(digits)}
+	for len(b) < 24 {
+		b = append(b, pick(all))
+	}
+	// shuffle
+	for i := len(b) - 1; i > 0; i-- {
+		n, _ := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
+		j := int(n.Int64())
+		b[i], b[j] = b[j], b[i]
+	}
+	return string(b)
+}
+
+// ---- PROVISION -------------------------------------------------------------
+
+func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) error {
+	if job.CP4OrganisationID == nil {
+		return fail(store.CodeMissingOrg, "client %d has no CP4 organisation", job.ClientID)
+	}
+	if !source.ValidDomain(job.Domain) {
+		return fail(store.CodeInvalidInput, "invalid domain %q", job.Domain)
+	}
+	org := *job.CP4OrganisationID
+	t := &job.Target
+
+	// Source first: no project is built for an account that cannot be read.
+	src, err := w.sourceHost(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+	acct, err := source.Inspect(ctx, src, job.CPanelUser, job.Domain)
+	if err != nil {
+		return fail(store.CodeNoSource, "inspect %s on %s: %v", job.CPanelUser, job.SourceServer, err)
+	}
+	t.SourceDocroot, t.PHPVersion = acct.Docroot, acct.PHPVersion
+	lg.Info("source: docroot %s, PHP %s, databases %v", acct.Docroot, orDash(acct.PHPVersion), acct.Databases)
+	if _, err := w.inspectAccount(ctx, job, src, acct, lg); err != nil {
+		return err
+	}
+	_ = w.st.Save(job)
+
+	// The project. Looked up by name before building, so a retry after a
+	// failure half-way does not build a second one.
+	if t.AppID == 0 {
+		app, err := w.cp4.FindApp(ctx, org, job.Domain)
+		if err != nil {
+			return err
+		}
+		if app != nil {
+			lg.Info("project %q already exists (app %d), reusing it", job.Domain, app.ID)
+			t.AppID = app.ID
+		}
+	}
+	if t.AppID == 0 {
+		pkg, err := w.sharedPackageID(ctx)
+		if err != nil {
+			return err
+		}
+		lg.Info("building project %q from package %d for organisation %d", job.Domain, pkg, org)
+		rtID, err := w.cp4.CreateRootTask(ctx, pkg, org, job.Domain)
+		if err != nil {
+			return err
+		}
+		lg.Info("CP4 root task %d started; waiting for the package to be built", rtID)
+		rt, err := w.cp4.WaitRootTask(ctx, rtID, 20*time.Minute, func(rt *cp4.RootTask) {
+			// Record the app as soon as it exists, so the dashboard links
+			// it and a restart finds it, while CP4 is still building.
+			if id := cp4.ProjectFromRootTask(rt).AppID; id != 0 && t.AppID == 0 {
+				t.AppID = id
+				job.CP4ProjectID = &t.AppID
+				_ = w.st.Save(job)
+				lg.Info("project created: app %d (CP4 is still building its components)", id)
+			}
+		})
+		if rt != nil {
+			p := cp4.ProjectFromRootTask(rt)
+			t.AppID, t.PHPComponentID, t.PHPComponentName = p.AppID, p.PHPComponentID, p.PHPComponentName
+			t.MySQLComponentID, t.MySQLName, t.SSHUser, t.SystemID = p.MySQLComponentID, p.MySQLName, p.SSHUser, p.SystemID
+		}
+		if t.AppID != 0 {
+			job.CP4ProjectID = &t.AppID
+			_ = w.st.Save(job)
+		}
+		if err != nil {
+			return err
+		}
+		lg.Info("project built: app %d", t.AppID)
+	}
+	job.CP4ProjectID = &t.AppID
+
+	// Components, read back from CP4 rather than trusted from the root task.
+	comps, err := w.cp4.Components(ctx, t.AppID)
+	if err != nil {
+		return err
+	}
+	for _, c := range comps {
+		switch {
+		case c.Type == "php" && (t.PHPComponentID == 0 || t.PHPComponentID == c.ID):
+			t.PHPComponentID, t.PHPComponentName = c.ID, c.Name
+		case c.Type == "mysql" && t.MySQLComponentID == 0:
+			t.MySQLComponentID, t.MySQLName = c.ID, c.Name
+		}
+	}
+	if t.PHPComponentID == 0 {
+		return fail(store.CodeProvision, "project %d has no PHP component", t.AppID)
+	}
+	job.CP4WebsiteID = &t.PHPComponentID
+
+	php, err := w.waitComponent(ctx, t.AppID, t.PHPComponentID, 10*time.Minute)
+	if err != nil {
+		return err
+	}
+	// The web server first: it says which PHP versions it offers.
+	if php.System != nil {
+		t.SystemID = php.System.ID
+	} else if t.SystemID == 0 {
+		// A package project sits in a system group: its website is on the
+		// machine of the group that runs PHP.
+		id, name, err := w.groupSystemRunning(ctx, t.AppID, "php", "")
+		if err != nil {
+			return fail(store.CodeProvision, "find the web server: %v", err)
+		}
+		t.SystemID = id
+		lg.Info("web server: %s (system %d)", name, id)
+	}
+
+	// PHP: the version the site runs on the cPanel server, or the closest
+	// one the web server offers.
+	if t.PHPVersion == "" {
+		lg.Warn("PHP version on the cPanel server unknown; keeping CP4's %s", php.Param("version"))
+	} else {
+		offered, err := w.cp4.SystemPHPVersions(ctx, t.SystemID)
+		if err != nil {
+			lg.Warn("PHP versions of system %d: %v", t.SystemID, err)
+		}
+		want, why := ChoosePHP(t.PHPVersion, offered)
+		if why != "" {
+			lg.Warn("%s", why)
+		}
+		if cur := php.Param("version"); cur != want {
+			if err := w.cp4.PatchComponent(ctx, t.AppID, php, map[string]any{"version": want}); err != nil {
+				return fail(store.CodeProvision, "set PHP %s (the cPanel server runs %s): %v", want, t.PHPVersion, err)
+			}
+			lg.Info("PHP version set to %s (was %s; the cPanel server runs %s)", want, cur, t.PHPVersion)
+			if php, err = w.waitComponent(ctx, t.AppID, t.PHPComponentID, 10*time.Minute); err != nil {
+				return err
+			}
+		} else {
+			lg.Info("PHP %s, as on the cPanel server", cur)
+		}
+	}
+	if u := php.Param("user"); u != "" {
+		t.SSHUser = u
+	}
+	if !source.ValidUser(t.SSHUser) {
+		return fail(store.CodeProvision, "PHP component has unusable SSH user %q", t.SSHUser)
+	}
+	t.TargetHome = "/var/web/" + t.SSHUser
+	// The main site keeps its folder: the website serves public_html unless
+	// cPanel served the domain from elsewhere in the home.
+	mainDir := t.Report.Sites[0].Dir
+	t.TargetDocroot = t.TargetHome + "/" + mainDir
+	if want := "/" + mainDir; strings.TrimSuffix(php.Param("path"), "/") != want {
+		if err := w.cp4.PatchComponent(ctx, t.AppID, php, map[string]any{"path": want}); err != nil {
+			return fail(store.CodeProvision, "serve the website from %s: %v", want, err)
+		}
+		lg.Info("website document root set to %s (was %s)", want, php.Param("path"))
+		if php, err = w.waitComponent(ctx, t.AppID, t.PHPComponentID, 10*time.Minute); err != nil {
+			return err
+		}
+	}
+	v4, _, err := w.cp4.SystemIPs(ctx, t.SystemID)
+	if err != nil {
+		return err
+	}
+	job.TargetServerIP = v4
+
+	// Hostnames on the website. handleDns stays off: DNS moves at cutover.
+	urls, err := w.cp4.ComponentURLs(ctx, t.AppID, t.PHPComponentID)
+	if err != nil {
+		return err
+	}
+	ours := map[string]bool{}
+	for _, d := range t.Report.Domains() {
+		ours[d], ours["www."+d] = true, true
+	}
+	for _, u := range urls {
+		if job.CP4DemoURL == "" || u.Primary {
+			if !ours[strings.ToLower(u.Content)] {
+				job.CP4DemoURL = "https://" + u.Content
+			}
+		}
+	}
+	// The domain and its other names on the website; the account's other
+	// folders as virtual hosts.
+	if err := w.provisionSites(ctx, job, php, lg); err != nil {
+		return err
+	}
+	_ = w.st.Save(job)
+
+	// Databases: the one the site's config names goes to the package's
+	// MySQL component, any others get a component of their own.
+	if err := w.provisionDatabases(ctx, job, src, acct, lg); err != nil {
+		return err
+	}
+
+	if id := w.cfg.Migration.TargetSSH.SSHKeyID; id != 0 {
+		lg.Info("linking SSH key %d to the website", id)
+		if err := w.cp4.LinkSSHKey(ctx, t.AppID, t.PHPComponentID, id, 5*time.Minute); err != nil {
+			return err
+		}
+	}
+	lg.Info("target: %s@%s:%s, demo %s", t.SSHUser, job.TargetServerIP, t.TargetDocroot, orDash(job.CP4DemoURL))
+	return nil
+}
+
+func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src remote.Host, acct *source.Account, lg *jobLog) error {
+	t := &job.Target
+	if len(acct.Databases) == 0 {
+		lg.Info("no databases to migrate")
+		return nil
+	}
+	// The database the site's own config file names comes first.
+	primary := ""
+	for _, f := range rewrite.Files {
+		out, err := src.Run(ctx, "cat "+remote.Quote(acct.Docroot+"/"+f.Path)+" 2>/dev/null || true")
+		if err == nil {
+			if n := rewrite.ConfiguredDBName(f.Path, out); n != "" {
+				primary = n
+				lg.Info("%s uses database %s", f.Path, n)
+				break
+			}
+		}
+	}
+	ordered := []string{}
+	for _, d := range acct.Databases {
+		if d == primary {
+			ordered = append([]string{d}, ordered...)
+		} else {
+			ordered = append(ordered, d)
+		}
+	}
+	if primary == "" && len(ordered) > 1 {
+		lg.Warn("no config file names a database; %s goes to the package database", ordered[0])
+	}
+
+	for i, srcDB := range ordered {
+		idx := -1
+		for j := range t.Databases {
+			if t.Databases[j].Source == srcDB {
+				idx = j
+			}
+		}
+		if idx < 0 {
+			t.Databases = append(t.Databases, store.Database{Source: srcDB})
+			idx = len(t.Databases) - 1
+		}
+		d := &t.Databases[idx] // no append below, so the pointer stays valid
+		if d.ComponentID == 0 {
+			if i == 0 && t.MySQLComponentID != 0 {
+				d.ComponentID = t.MySQLComponentID
+			} else {
+				pass := password()
+				name := strings.ReplaceAll(strings.TrimPrefix(srcDB, job.CPanelUser+"_"), "_", "-")
+				id, err := w.createMySQL(ctx, t.AppID, name, pass)
+				if err != nil {
+					return fmt.Errorf("database for %s: %w", srcDB, err)
+				}
+				d.ComponentID, d.Pass = id, pass
+				lg.Info("created database component %d for %s", id, srcDB)
+			}
+			_ = w.st.Save(job)
+		}
+		comp, err := w.waitComponent(ctx, t.AppID, d.ComponentID, 10*time.Minute)
+		if err != nil {
+			return err
+		}
+		if d.Pass == "" {
+			// A package database gets a password CP4 never shows: set one.
+			pass := password()
+			if err := w.cp4.PatchComponent(ctx, t.AppID, comp, map[string]any{"pass": pass}); err != nil {
+				return fmt.Errorf("set password on database %d: %w", d.ComponentID, err)
+			}
+			d.Pass = pass
+			_ = w.st.Save(job)
+			if comp, err = w.waitComponent(ctx, t.AppID, d.ComponentID, 10*time.Minute); err != nil {
+				return err
+			}
+		}
+		d.User = comp.Param("user")
+		d.Name = comp.Param("name")
+		if d.Name == "" {
+			d.Name = d.User
+		}
+		d.Host = ""
+		dbSystem := 0
+		if comp.System != nil {
+			dbSystem = comp.System.ID
+		} else if id, name, err := w.groupSystemRunning(ctx, t.AppID, "mysql", comp.Param("version")); err == nil {
+			dbSystem = id
+			lg.Info("database server for %s: %s (system %d)", srcDB, name, id)
+		} else {
+			lg.Warn("database server for %s: %v", srcDB, err)
+		}
+		if dbSystem != 0 {
+			if h, err := w.cp4.SystemPrivateIP(ctx, dbSystem); err == nil {
+				d.Host = h
+			} else {
+				lg.Warn("database server %d: %v", dbSystem, err)
+			}
+		}
+		if d.Host == "" {
+			if h := comp.Param("host"); h != "" && h != "%" {
+				d.Host = h
+			} else {
+				d.Host = "localhost"
+			}
+		}
+		if d.User == "" || d.Name == "" {
+			return fail(store.CodeProvision, "database component %d has no user/name yet", d.ComponentID)
+		}
+		lg.Info("database %s → %s on %s", srcDB, d.Name, d.Host)
+		_ = w.st.Save(job)
+	}
+	return nil
+}
+
+func (w *Worker) createMySQL(ctx context.Context, appID int, name, pass string) (int, error) {
+	return w.cp4.CreateComponent(ctx, appID, map[string]any{
+		"name": name, "appcomponenttype": "mysql", "limitGroup": "database", "pass": pass,
+	})
+}
+
+// ---- DATA ------------------------------------------------------------------
+
+func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) error {
+	t := &job.Target
+	if t.AppID == 0 || job.TargetServerIP == "" || t.TargetDocroot == "" || t.SourceDocroot == "" || t.SourceHome == "" || t.TargetHome == "" {
+		return fail(store.CodeData, "provisioning has not finished; retry from PROVISION")
+	}
+	src, err := w.sourceHost(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+	dst := w.targetHost(job)
+	if err := waitSSH(ctx, dst, 3*time.Minute, lg); err != nil {
+		return fail(store.CodeData, "SSH to target: %v", err)
+	}
+
+	// Files: two hops through a local staging copy (rsync has one remote
+	// side). The staging copy is kept until the job is verified, so a retry
+	// only transfers what changed.
+	stage := filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)) + "/"
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		return err
+	}
+	if err := w.copyHome(ctx, job, src, dst, stage, lg); err != nil {
+		return err
+	}
+
+	// Databases, streamed source → target without a local copy.
+	for _, d := range t.Databases {
+		lg.Info("importing database %s into %s", d.Source, d.Name)
+		cnf := fmt.Sprintf("[client]\nuser=%q\npassword=%q\nhost=%q\ndefault-character-set=utf8mb4\n", d.User, d.Pass, d.Host)
+		cnfPath := "$HOME/.migrate-" + reUnsafe.ReplaceAllString(d.Name, "_") + ".cnf"
+		if _, err := dst.RunInput(ctx, "umask 077 && cat > "+cnfPath, strings.NewReader(cnf)); err != nil {
+			return fail(store.CodeData, "write client config: %v", err)
+		}
+		err := remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst,
+			"mysql --defaults-extra-file="+cnfPath+" "+remote.Quote(d.Name))
+		_, _ = dst.Run(context.Background(), "rm -f "+cnfPath)
+		if err != nil {
+			return fail(store.CodeData, "database %s: %v", d.Source, err)
+		}
+	}
+
+	// Database settings in every site's configuration files.
+	if len(t.Databases) > 0 {
+		byName := map[string]store.Database{}
+		for _, d := range t.Databases {
+			byName[d.Source] = d
+		}
+		configs, err := w.siteConfigs(ctx, job, dst)
+		if err != nil {
+			return fail(store.CodeData, "find configuration files: %v", err)
+		}
+		for _, p := range configs {
+			var f *rewrite.File
+			for i := range rewrite.Files {
+				if path.Base(p) == rewrite.Files[i].Path {
+					f = &rewrite.Files[i]
+				}
+			}
+			if f == nil {
+				continue
+			}
+			content, err := dst.Run(ctx, "cat "+remote.Quote(p))
+			if err != nil || content == "" {
+				continue
+			}
+			rel := strings.TrimPrefix(p, t.TargetHome+"/")
+			d, ok := byName[rewrite.ConfiguredDBName(f.Path, content)]
+			if !ok {
+				// Only the main site's own config falls back to the package
+				// database; another one names a database that is not the
+				// account's (or none).
+				if path.Dir(p) != t.TargetDocroot {
+					lg.Warn("%s names no database of this account; left as it is", rel)
+					continue
+				}
+				d = t.Databases[0]
+			}
+			out, n := f.Apply(content, rewrite.Creds{Name: d.Name, User: d.User, Pass: d.Pass, Host: d.Host})
+			if n == 0 {
+				continue
+			}
+			if err := writeKeepingOriginal(ctx, dst, p, out); err != nil {
+				return fail(store.CodeData, "rewrite %s: %v", rel, err)
+			}
+			lg.Info("%s: %d database setting(s) rewritten (%s)", rel, n, d.Source)
+		}
+	}
+
+	// cPanel leftovers: php_value lines, PHP handlers, /home paths; the
+	// account's PHP settings; memory limit and extensions; cron jobs.
+	if err := w.fixSiteFiles(ctx, job, dst, lg); err != nil {
+		return err
+	}
+	w.applyPHPLimits(ctx, job, dst, lg)
+	w.migrateCrons(ctx, job, lg)
+	_ = w.st.Save(job)
+
+	// Caches: whatever was cached on the old server names its paths.
+	for _, dir := range siteDirs(t) {
+		clear := fmt.Sprintf(`cd %s || exit 0
+rm -rf wp-content/cache/* wp-content/litespeed/* cache/* storage/framework/cache/data/* storage/framework/views/* 2>/dev/null
+if [ -f wp-config.php ] && command -v wp >/dev/null; then wp cache flush --quiet 2>/dev/null; wp rewrite flush --quiet 2>/dev/null; fi
+true`, remote.Quote(dir))
+		if _, err := dst.Run(ctx, clear); err != nil {
+			lg.Warn("clearing caches in %s: %v", dir, err)
+		}
+	}
+	return nil
+}
+
+var reUnsafe = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+
+var reStats = regexp.MustCompile(`(?m)^(Number of regular files transferred|Total transferred file size): (.*)$`)
+
+func rsyncSummary(out string) string {
+	var parts []string
+	for _, m := range reStats.FindAllStringSubmatch(out, -1) {
+		parts = append(parts, strings.ToLower(m[1])+" "+m[2])
+	}
+	if len(parts) == 0 {
+		return "done"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ---- VERIFY ----------------------------------------------------------------
+
+func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
+	if job.TargetServerIP == "" {
+		return fail(store.CodeVerifyHTTP, "no target server IP; retry from PROVISION")
+	}
+	demoHost := ""
+	if u, err := url.Parse(job.CP4DemoURL); err == nil {
+		demoHost = u.Hostname()
+	}
+	res, err := verify.Compare(ctx, verify.Options{
+		Domain: job.Domain, TargetIP: job.TargetServerIP, DemoHost: demoHost,
+		Threshold: w.cfg.Migration.VerifyThreshold, Timeout: w.cfg.VerifyTimeout(),
+		Pages: max(w.cfg.Migration.VerifyPages, 0), Assets: max(w.cfg.Migration.VerifyAssets, 0),
+	})
+	if res != nil {
+		job.DiffPreview = res.DiffPreview
+	}
+	if err != nil {
+		job.Status = store.VerificationFailed
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = store.StepVerify, store.CodeVerifyHTTP, err.Error()
+		job.VerificationNotes = err.Error()
+		lg.Error("verification could not fetch the site: %v", err)
+		return errStop
+	}
+	score := res.Score
+	job.DiffScore = &score
+	job.VerificationNotes = strings.Join(res.Notes, "; ")
+	for _, p := range res.Pages {
+		switch {
+		case p.Skipped:
+			lg.Info("  %s: skipped (%s)", p.Path, p.Note)
+		case p.Passed:
+			lg.Info("  %s: %.1f%%", p.Path, p.Score*100)
+		default:
+			lg.Warn("  %s: %s", p.Path, p.Note)
+		}
+	}
+	for _, b := range res.BrokenAssets {
+		lg.Warn("  asset %s", b)
+	}
+	lg.Info("source HTTP %d, target HTTP %d; %s", res.SourceStatus, res.TargetStatus, res.Summary())
+
+	vis := w.verifyVisual(ctx, job, res, lg)
+	extra := w.verifyOtherSites(ctx, job, lg)
+	if (vis != nil && !vis.Passed) || len(extra) > 0 {
+		notes := res.Notes
+		if vis != nil {
+			notes = append(notes, vis.Notes()...)
+		}
+		job.VerificationNotes = strings.Join(append(notes, extra...), "; ")
+	}
+	if !res.Passed || (vis != nil && !vis.Passed) || len(extra) > 0 {
+		job.Status = store.VerificationFailed
+		job.FailedStep = store.StepVerify
+		job.ErrorCode = store.CodeVerifyDiff
+		for _, p := range res.Pages {
+			if !p.Skipped && !p.Passed && (p.TargetStatus != 200 || p.SourceStatus != 200) {
+				job.ErrorCode = store.CodeVerifyHTTP
+			}
+		}
+		if len(res.BrokenAssets) > 0 && job.ErrorCode == store.CodeVerifyDiff {
+			job.ErrorCode = store.CodeVerifyAssets
+		}
+		if res.Passed && vis != nil && !vis.Passed {
+			job.ErrorCode = store.CodeVerifyVisual
+		}
+		job.ErrorMessage = job.VerificationNotes
+		lg.Warn("verification failed, DNS left alone: %s", job.VerificationNotes)
+		return errStop
+	}
+	// Verified: the staging copy is no longer needed.
+	_ = os.RemoveAll(filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)))
+	return nil
+}
+
+// verifyVisual renders the homepage and the first compared pages on both
+// servers in headless Chrome and compares the screenshots. nil when the
+// check is off or cannot run (no Chrome): that is logged, not a failure.
+func (w *Worker) verifyVisual(ctx context.Context, job *store.Job, res *verify.Result, lg *jobLog) *verify.VisualResult {
+	n := w.cfg.Migration.VerifyVisualPages
+	if n < 0 {
+		return nil
+	}
+	chrome := verify.FindChrome(w.cfg.Migration.ChromePath)
+	if chrome == "" {
+		lg.Warn("visual check skipped: no Chrome found (migration.chrome_path)")
+		return nil
+	}
+	paths := []string{"/"}
+	for _, p := range res.Pages {
+		if len(paths) >= n {
+			break
+		}
+		if p.Path != "/" && !p.Skipped && p.SourceStatus == 200 {
+			paths = append(paths, p.Path)
+		}
+	}
+	vis, err := verify.Visual(ctx, verify.VisualOptions{
+		Chrome: chrome, Domain: job.Domain, TargetIP: job.TargetServerIP,
+		Threshold: w.cfg.Migration.VerifyVisualThreshold, Dir: w.cfg.ScreensDir(job.ID),
+	}, paths)
+	if err != nil {
+		lg.Warn("visual check could not run: %v", err)
+		return nil
+	}
+	for _, p := range vis.Pages {
+		switch {
+		case p.Skipped:
+			lg.Info("  screenshot %s: skipped (%s)", p.Path, p.Note)
+		case p.Passed:
+			lg.Info("  screenshot %s: %.1f%% the same", p.Path, p.Score*100)
+		default:
+			lg.Warn("  screenshot %s: %s", p.Path, p.Note)
+		}
+	}
+	lg.Info("%s", vis.Summary())
+	return vis
+}
+
+// ---- DNS -------------------------------------------------------------------
+
+func (w *Worker) checkNS(ctx context.Context, job *store.Job, lg *jobLog) (*dnscheck.Result, error) {
+	r, err := dnscheck.Lookup(ctx, job.Domain, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin)
+	if err != nil {
+		return nil, fail(store.CodeDNS, "NS lookup: %v", err)
+	}
+	job.Nameservers = r.Nameservers
+	isX := r.IsXenius
+	job.IsXeniusNS = &isX
+	lg.Info("nameservers: %s (Xenius: %v)", strings.Join(r.Nameservers, ", "), r.IsXenius)
+	return r, nil
+}
+
+func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
+	ns, err := w.checkNS(ctx, job, lg)
+	if job.SkipDNS {
+		// The nameservers are only informative here: a failed lookup does
+		// not hold up a job that will not touch DNS.
+		if err != nil {
+			lg.Warn("%v", err)
+		}
+		now := time.Now()
+		job.Status = store.CompletedNoDNS
+		job.CompletedAt = &now
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		lg.Info("DNS left alone for this account (update DNS is off); migration complete")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if ns.IsXenius && ns.Partial {
+		lg.Info("not all nameservers are Xenius', but enough (%d needed): DNS is updated in CP4", w.cfg.Migration.XeniusNSMin)
+	}
+	if !ns.IsXenius {
+		if ns.Partial {
+			lg.Warn("too few of the nameservers are Xenius' (%d needed); treated as external", w.cfg.Migration.XeniusNSMin)
+		}
+		job.Status = store.DNSManualRequired
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		return errStop
+	}
+	if !w.AutoDNS() {
+		job.Status = store.Verified
+		lg.Info("automatic DNS cutover is off; waiting for an operator")
+		return errStop
+	}
+	if err := w.cutover(ctx, job, lg); err != nil {
+		return err
+	}
+	now := time.Now()
+	job.Status = store.DNSUpdated
+	job.CompletedAt = &now
+	return nil
+}
+
+// cutover points the account's domains at the target server in CP4: the
+// main domain (an error stops the job), then the other domains whose zone
+// is in CP4 on Xenius nameservers (a problem there is a follow-up).
+func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error {
+	if err := w.cutoverDomain(ctx, job, job.Domain, true, lg); err != nil {
+		return err
+	}
+	t := &job.Target
+	for _, s := range t.Report.Sites {
+		if s.ComponentID == 0 {
+			continue
+		}
+		for _, d := range s.Domains {
+			if d == job.Domain {
+				continue
+			}
+			ns, err := dnscheck.Lookup(ctx, d, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin)
+			if err != nil {
+				lg.Warn("%s: NS lookup: %v", d, err)
+				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s not switched (NS lookup failed): point it at %s", d, job.TargetServerIP))
+				continue
+			}
+			if !ns.IsXenius {
+				lg.Info("%s is on other nameservers (%s): the customer has to point it at %s", d, strings.Join(ns.Nameservers, ", "), job.TargetServerIP)
+				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s is not with Xenius (%s): point %s at %s", d, strings.Join(ns.Nameservers, ", "), strings.Join(w.hostnames(job, []string{d}), " and "), job.TargetServerIP))
+				continue
+			}
+			if err := w.cutoverDomain(ctx, job, d, w.wantsWWW(job, d), lg); err != nil {
+				lg.Warn("%s: %v", d, err)
+				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s not switched: %v", d, err))
+			}
+		}
+	}
+	_ = w.st.Save(job)
+	return nil
+}
+
+// cutoverDomain points domain (and www.domain) at the target server in its
+// CP4 zone: A records set, AAAA set or removed. Mail records that reached
+// the cPanel server through those names are first made to point there
+// directly (keepMail). A www name that does not exist is only created with
+// withWWW.
+func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain string, withWWW bool, lg *jobLog) error {
+	zone, sub, err := w.findZone(ctx, domain)
+	if err != nil {
+		return err
+	}
+	v4, v6, err := w.cp4.SystemIPs(ctx, job.Target.SystemID)
+	if err != nil {
+		return err
+	}
+	records, err := w.cp4.Records(ctx, zone.ID)
+	if err != nil {
+		return err
+	}
+	full := strings.ToLower(zone.Fullname)
+	snapPrefix := full + ": "
+	recorded := false
+	for _, p := range job.Target.PreviousRecords {
+		if strings.HasPrefix(p, snapPrefix) {
+			recorded = true
+		}
+	}
+	if !recorded {
+		for _, r := range records {
+			switch r.Type {
+			case "A", "AAAA", "CNAME", "MX":
+				prio := ""
+				if r.Type == "MX" {
+					prio = fmt.Sprintf(" prio=%d", r.Priority)
+				}
+				job.Target.PreviousRecords = append(job.Target.PreviousRecords, fmt.Sprintf("%s%s %s %s ttl=%d%s", snapPrefix, orAt(r.Name), r.Type, r.Content, r.TTL, prio))
+			}
+		}
+		_ = w.st.Save(job)
+	}
+	ttl := w.cfg.Migration.DNSTTL
+	www := joinName("www", sub)
+	names := []string{sub}
+	hasName := func(n string) bool {
+		for _, r := range records {
+			if strings.EqualFold(r.Name, n) {
+				return true
+			}
+		}
+		return false
+	}
+	if withWWW || hasName(www) {
+		names = append(names, www)
+	}
+
+	// Mail stays on the cPanel server.
+	oldIP := job.Target.SourceIP
+	for _, r := range records {
+		if r.Type == "A" && strings.EqualFold(r.Name, sub) && r.Content != v4 {
+			oldIP = r.Content
+			break
+		}
+	}
+	var moving []string
+	for _, n := range names {
+		moving = append(moving, fqdn(n, full, false))
+	}
+	if oldIP != "" {
+		for _, c := range keepMail(records, full, sub, oldIP, moving, ttl) {
+			switch {
+			case c.Old != nil && c.New != nil:
+				err = w.cp4.UpdateRecord(ctx, zone.ID, *c.New)
+			case c.Old != nil:
+				err = w.cp4.DeleteRecord(ctx, zone.ID, c.Old.ID)
+			default:
+				err = w.cp4.CreateRecord(ctx, zone.ID, *c.New)
+			}
+			if err != nil {
+				return fmt.Errorf("keep mail on the cPanel server (%s): %w", c.Why, err)
+			}
+			lg.Info("mail: %s", c.Why)
+		}
+		if records, err = w.cp4.Records(ctx, zone.ID); err != nil {
+			return err
+		}
+	}
+
+	for _, name := range names {
+		hasCNAME := false
+		for _, r := range records {
+			if r.Type == "CNAME" && strings.EqualFold(r.Name, name) {
+				hasCNAME = true
+			}
+		}
+		if hasCNAME {
+			lg.Info("%s is a CNAME (%s), left as it is", orAt(name), zone.Fullname)
+			continue
+		}
+		if err := w.setRecords(ctx, zone.ID, records, name, "A", v4, ttl, lg); err != nil {
+			return err
+		}
+		if v6 != "" {
+			if err := w.setRecords(ctx, zone.ID, records, name, "AAAA", v6, ttl, lg); err != nil {
+				return err
+			}
+		} else {
+			// An AAAA left on the old server would keep IPv6 visitors there.
+			for _, r := range records {
+				if r.Type == "AAAA" && strings.EqualFold(r.Name, name) {
+					if err := w.cp4.DeleteRecord(ctx, zone.ID, r.ID); err != nil {
+						return fmt.Errorf("delete AAAA %s: %w", orAt(name), err)
+					}
+					lg.Info("deleted AAAA %s %s (target has no IPv6)", orAt(name), r.Content)
+				}
+			}
+		}
+	}
+	job.Target.Report.MarkSwitched(domain)
+	lg.Info("%s now points at %s", domain, v4)
+	return nil
+}
+
+// setRecords makes name have exactly one record of type typ, with content.
+func (w *Worker) setRecords(ctx context.Context, zoneID int, records []cp4.Record, name, typ, content string, ttl int, lg *jobLog) error {
+	var existing []cp4.Record
+	for _, r := range records {
+		if r.Type == typ && strings.EqualFold(r.Name, name) {
+			existing = append(existing, r)
+		}
+	}
+	if len(existing) == 0 {
+		if err := w.cp4.CreateRecord(ctx, zoneID, cp4.Record{Type: typ, Name: name, Content: content, TTL: ttl}); err != nil {
+			return fmt.Errorf("create %s %s: %w", typ, orAt(name), err)
+		}
+		lg.Info("created %s %s → %s", typ, orAt(name), content)
+		return nil
+	}
+	first := existing[0]
+	if first.Content != content || (ttl > 0 && first.TTL != ttl) {
+		first.Content, first.TTL = content, ttl
+		if err := w.cp4.UpdateRecord(ctx, zoneID, first); err != nil {
+			return fmt.Errorf("update %s %s: %w", typ, orAt(name), err)
+		}
+		lg.Info("updated %s %s → %s (was %s)", typ, orAt(name), content, existing[0].Content)
+	}
+	for _, r := range existing[1:] {
+		if err := w.cp4.DeleteRecord(ctx, zoneID, r.ID); err != nil {
+			return fmt.Errorf("delete extra %s %s: %w", typ, orAt(name), err)
+		}
+		lg.Info("deleted extra %s %s %s", typ, orAt(name), r.Content)
+	}
+	return nil
+}
+
+// findZone returns the CP4 zone the domain is in and the domain's name
+// relative to it ("" for the apex).
+func (w *Worker) findZone(ctx context.Context, domain string) (*cp4.Domain, string, error) {
+	labels := strings.Split(domain, ".")
+	for i := 0; i < len(labels)-1; i++ {
+		zone := strings.Join(labels[i:], ".")
+		d, err := w.cp4.FindDomain(ctx, zone)
+		if err != nil {
+			return nil, "", err
+		}
+		if d != nil {
+			return d, strings.Join(labels[:i], "."), nil
+		}
+	}
+	return nil, "", fail(store.CodeDNS, "no CP4 DNS zone found for %s", domain)
+}
+
+func joinName(a, b string) string {
+	if b == "" {
+		return a
+	}
+	return a + "." + b
+}
+
+func orAt(name string) string {
+	if name == "" {
+		return "@"
+	}
+	return name
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// ---- dry run ---------------------------------------------------------------
+
+// audit is what a job does in dry-run mode: everything that only reads.
+// The source account is located and inspected, the package and an existing
+// project are looked up, and the nameservers are recorded. The job then
+// goes back to PENDING.
+func (w *Worker) audit(ctx context.Context, job *store.Job) {
+	lg := &jobLog{st: w.st, job: job, step: "AUDIT"}
+	lg.Info("dry run: read-only audit")
+	job.Status, job.NextStep = store.Pending, store.StepProvision
+	var problems []string
+
+	if job.CP4OrganisationID == nil {
+		problems = append(problems, "no CP4 organisation")
+	} else if app, err := w.cp4.FindApp(ctx, *job.CP4OrganisationID, job.Domain); err != nil {
+		problems = append(problems, "CP4: "+err.Error())
+	} else if app != nil {
+		lg.Info("would reuse existing project %d", app.ID)
+	} else if pkg, err := w.sharedPackageID(ctx); err != nil {
+		problems = append(problems, "package: "+err.Error())
+	} else {
+		lg.Info("would build project %q from package %d in organisation %d", job.Domain, pkg, *job.CP4OrganisationID)
+	}
+
+	if len(w.cfg.Migration.CPanelServers) > 0 {
+		if src, err := w.sourceHost(ctx, job, lg); err != nil {
+			problems = append(problems, err.Error())
+		} else if acct, err := source.Inspect(ctx, src, job.CPanelUser, job.Domain); err != nil {
+			problems = append(problems, "inspect: "+err.Error())
+		} else {
+			lg.Info("source: docroot %s, PHP %s, databases %v", acct.Docroot, orDash(acct.PHPVersion), acct.Databases)
+			if _, err := w.inspectAccount(ctx, job, src, acct, lg); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	} else {
+		lg.Warn("no cPanel servers configured; source not inspected")
+		problems = append(problems, "source not inspected (migration.cpanel_servers is empty)")
+	}
+
+	if ns, err := w.checkNS(ctx, job, lg); err != nil {
+		problems = append(problems, err.Error())
+	} else if !ns.IsXenius {
+		lg.Info("external nameservers: DNS would need the customer")
+	}
+
+	if len(problems) > 0 {
+		job.VerificationNotes = "audit: " + strings.Join(problems, "; ")
+		lg.Warn("%s", job.VerificationNotes)
+	} else {
+		job.VerificationNotes = "audit: ok"
+	}
+	if err := w.st.Save(job); err != nil {
+		lg.Error("save: %v", err)
+	}
+}
+
+// PendingHosts are the hostnames the customer still has to point at CP4:
+// every name of the account's sites whose DNS the DNS step did not switch.
+func PendingHosts(job *store.Job) []string {
+	r := &job.Target.Report
+	done := map[string]bool{}
+	for _, d := range r.DNSSwitched {
+		done[d] = true
+	}
+	domains := r.Domains()
+	if len(domains) == 0 {
+		domains = []string{job.Domain}
+	}
+	var hosts []string
+	for _, d := range domains {
+		if done[d] {
+			continue
+		}
+		hosts = append(hosts, d)
+		if d == job.Domain || job.Target.DomainTypes[d] != "sub" {
+			hosts = append(hosts, "www."+d)
+		}
+	}
+	return hosts
+}
+
+// DNSInstructions is the text sent to a customer whose domain is on other
+// nameservers.
+func DNSInstructions(job *store.Job, ttl int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Domain: %s\n", job.Domain)
+	if len(job.Nameservers) > 0 {
+		fmt.Fprintf(&b, "Current nameservers: %s\n", strings.Join(job.Nameservers, ", "))
+	}
+	fmt.Fprintf(&b, "\nPlease change these DNS records at your DNS provider:\n\n")
+	fmt.Fprintf(&b, "  Type  Name                          Value\n")
+	for _, h := range PendingHosts(job) {
+		fmt.Fprintf(&b, "  A     %-29s %s\n", h+".", job.TargetServerIP)
+	}
+	fmt.Fprintf(&b, "\nIf there is an AAAA record for one of these names, remove it.\n")
+	fmt.Fprintf(&b, "If a www name is a CNAME to its domain, leave it as it is.\n")
+	fmt.Fprintf(&b, "Leave MX and other mail records unchanged: mail stays where it is. Suggested TTL: %d seconds.\n", ttl)
+	return b.String()
+}
+
+// groupSystemRunning finds the machine in the app's system group that runs a
+// cookbook ("php", "mysql"). With version set, a machine running exactly
+// that version wins; another one running the cookbook is the fallback.
+func (w *Worker) groupSystemRunning(ctx context.Context, appID int, cookbook, version string) (int, string, error) {
+	group, err := w.cp4.AppSystemgroup(ctx, appID)
+	if err != nil {
+		return 0, "", err
+	}
+	if group == 0 {
+		return 0, "", fmt.Errorf("app %d is in no system group", appID)
+	}
+	systems, err := w.cp4.SystemgroupSystems(ctx, group)
+	if err != nil {
+		return 0, "", err
+	}
+	fallbackID, fallbackName := 0, ""
+	for _, s := range systems {
+		cbs, err := w.cp4.SystemCookbooks(ctx, s.ID)
+		if err != nil {
+			continue
+		}
+		v, ok := cbs[cookbook]
+		if !ok {
+			continue
+		}
+		if version == "" || v == version {
+			return s.ID, s.Name, nil
+		}
+		if fallbackID == 0 {
+			fallbackID, fallbackName = s.ID, s.Name
+		}
+	}
+	if fallbackID != 0 {
+		return fallbackID, fallbackName, nil
+	}
+	return 0, "", fmt.Errorf("no machine in system group %d runs %s (looked at %d)", group, cookbook, len(systems))
+}
+
+// waitSSH logs in on the target until it works. CP4 reports an SSH key as
+// active on a component before the server has it in authorized_keys: the
+// first login a second later is refused (flex-repair.be), the same one
+// half a minute later works.
+func waitSSH(ctx context.Context, h remote.Host, timeout time.Duration, lg *jobLog) error {
+	deadline := time.Now().Add(timeout)
+	for attempt := 1; ; attempt++ {
+		_, err := h.Run(ctx, "true")
+		if err == nil {
+			if attempt > 1 {
+				lg.Info("SSH to %s works (attempt %d)", h, attempt)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		if attempt == 1 {
+			lg.Info("SSH key not active on %s yet; retrying for up to %s", h.Addr, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
+// ChoosePHP picks the PHP version for a site that runs want on the cPanel
+// server: want itself when offered, else the closest newer version (old code
+// survives a small upgrade better than a downgrade), else the newest older
+// one. why explains a version other than want; with nothing offered (the
+// list could not be read) want is tried as it is.
+func ChoosePHP(want string, offered []string) (version, why string) {
+	if len(offered) == 0 {
+		return want, ""
+	}
+	wv, ok := phpNum(want)
+	if !ok {
+		return want, ""
+	}
+	bestUp, bestDown := "", ""
+	upN, downN := 0, 0
+	for _, o := range offered {
+		n, ok := phpNum(o)
+		if !ok {
+			continue
+		}
+		switch {
+		case n == wv:
+			return o, ""
+		case n > wv && (bestUp == "" || n < upN):
+			bestUp, upN = o, n
+		case n < wv && (bestDown == "" || n > downN):
+			bestDown, downN = o, n
+		}
+	}
+	if bestUp != "" {
+		return bestUp, fmt.Sprintf("PHP %s is not offered on CP4 (offered: %s); using %s, the closest newer version", want, strings.Join(offered, ", "), bestUp)
+	}
+	if bestDown != "" {
+		return bestDown, fmt.Sprintf("PHP %s is not offered on CP4 (offered: %s); using %s, the newest available, which is OLDER: check the site", want, strings.Join(offered, ", "), bestDown)
+	}
+	return want, ""
+}
+
+// phpNum turns "8.4" into 804 for comparing.
+func phpNum(v string) (int, bool) {
+	maj, min, ok := strings.Cut(strings.TrimSpace(v), ".")
+	if !ok {
+		return 0, false
+	}
+	a, err1 := strconv.Atoi(maj)
+	b, err2 := strconv.Atoi(min)
+	if err1 != nil || err2 != nil {
+		return 0, false
+	}
+	return a*100 + b, true
+}
+
+// UpdateDNSNow is the operator's "Update DNS in CP4": it checks the
+// nameservers again and, when Xenius serves the domain, points the records
+// in the CP4 zone at the target server, whatever Auto DNS and the
+// account's Update DNS say — the operator asked for it. Only for migrated
+// jobs that wait on DNS.
+func (w *Worker) UpdateDNSNow(ctx context.Context, job *store.Job) error {
+	switch job.Status {
+	case store.Verified, store.CompletedNoDNS, store.DNSManualRequired:
+	default:
+		return fmt.Errorf("job is %s; DNS can be updated once it is migrated and verified", job.Status)
+	}
+	if w.DryRun() {
+		return fmt.Errorf("dry run is on: nothing is changed in CP4")
+	}
+	if job.TargetServerIP == "" {
+		return fmt.Errorf("no target server known; retry from PROVISION")
+	}
+	lg := &jobLog{st: w.st, job: job, step: "OPERATOR"}
+	lg.Info("update DNS in CP4 requested")
+	ns, err := w.checkNS(ctx, job, lg)
+	if err != nil {
+		_ = w.st.Save(job)
+		return err
+	}
+	if !ns.IsXenius {
+		_ = w.st.Save(job)
+		return fmt.Errorf("%s is not on Xenius nameservers (%s): the customer has to change DNS", job.Domain, strings.Join(ns.Nameservers, ", "))
+	}
+	if err := w.cutover(ctx, job, lg); err != nil {
+		lg.Error("DNS update failed: %v", err)
+		_ = w.st.Save(job)
+		return err
+	}
+	now := time.Now()
+	job.Status = store.DNSUpdated
+	job.CompletedAt = &now
+	job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+	lg.Info("DNS updated in CP4; migration complete")
+	return w.st.Save(job)
+}

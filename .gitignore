@@ -1,0 +1,11 @@
+# Secrets: CP4 token, database and SMTP credentials, SSH private keys
+/config.json
+/keys/
+
+# Runtime state: staging copies of customer homes, screenshots, known_hosts
+/state/
+
+# Build output
+/bin/
+
+.DS_Store

@@ -1,0 +1,153 @@
+package rewrite
+
+// What cPanel left in a site that CP4 does not run: php_value lines in
+// .htaccess (Apache with PHP-FPM answers them with a 500), cPanel's PHP
+// handler lines, hard-coded /home/<user> paths, and PHP binaries in cron
+// commands.
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+var (
+	rePHPDirective = regexp.MustCompile(`(?i)^\s*(php_value|php_admin_value|php_flag|php_admin_flag)\s+(\S+)\s+(.*?)\s*$`)
+	reHandler      = regexp.MustCompile(`(?i)^\s*(AddHandler|AddType|SetHandler)\s+.*(x-httpd-(ea-|alt-)?php|application/x-httpd-php|lsphp)`)
+	reIfModule     = regexp.MustCompile(`(?i)^\s*<IfModule\s+([^>]+)>`)
+	reIfModuleEnd  = regexp.MustCompile(`(?i)^\s*</IfModule>`)
+)
+
+const disabledMark = "# [cpmigrate] "
+
+// HTAccess comments out the PHP directives and cPanel PHP handler lines of
+// an .htaccess, which break a site on CP4, and returns the ini values they
+// set ("memory_limit" → "512M"; a flag becomes On/Off) for a .user.ini.
+// IfModule blocks for mod_php/lsapi stay as they are: Apache skips them on
+// CP4, and their values are still collected. changed counts the lines
+// commented out.
+func HTAccess(content string) (out string, ini map[string]string, changed int) {
+	ini = map[string]string{}
+	lines := strings.Split(content, "\n")
+	depth := 0 // inside an <IfModule mod_php…/lsapi…> block
+	for i, line := range lines {
+		if m := reIfModule.FindStringSubmatch(line); m != nil {
+			if depth > 0 || isPHPModule(m[1]) {
+				depth++
+			}
+		} else if reIfModuleEnd.MatchString(line) && depth > 0 {
+			depth--
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if m := rePHPDirective.FindStringSubmatch(line); m != nil {
+			v := strings.Trim(m[3], `"'`)
+			if strings.HasSuffix(strings.ToLower(m[1]), "flag") {
+				v = flag(v)
+			}
+			ini[strings.ToLower(m[2])] = v
+			if depth > 0 {
+				continue // Apache ignores it on CP4 anyway
+			}
+			lines[i] = disabledMark + line
+			changed++
+			continue
+		}
+		if depth == 0 && reHandler.MatchString(line) {
+			lines[i] = disabledMark + line
+			changed++
+		}
+	}
+	return strings.Join(lines, "\n"), ini, changed
+}
+
+func isPHPModule(m string) bool {
+	m = strings.ToLower(m)
+	return strings.Contains(m, "php") || strings.Contains(m, "lsapi") || strings.Contains(m, "suphp")
+}
+
+func flag(v string) string {
+	switch strings.ToLower(v) {
+	case "on", "1", "true", "yes":
+		return "On"
+	case "off", "0", "false", "no", "":
+		return "Off"
+	}
+	return v
+}
+
+// UserINI merges values into an existing .user.ini: a key already set
+// there keeps its value (the customer set it on purpose). Returns the new
+// content and the keys added.
+func UserINI(existing string, values map[string]string) (string, []string) {
+	have := map[string]bool{}
+	for _, line := range strings.Split(existing, "\n") {
+		if k, _, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(strings.TrimSpace(line), ";") {
+			have[strings.ToLower(strings.TrimSpace(k))] = true
+		}
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		if !have[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		return existing, nil
+	}
+	var b strings.Builder
+	b.WriteString(existing)
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		b.WriteString("\n")
+	}
+	b.WriteString("; moved here from the cPanel server's PHP settings by cpmigrate\n")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s = %s\n", k, iniValue(values[k]))
+	}
+	return b.String(), keys
+}
+
+var bareINI = regexp.MustCompile(`^[A-Za-z0-9_./:,\-]*$`)
+
+func iniValue(v string) string {
+	if bareINI.MatchString(v) {
+		return v
+	}
+	return `"` + strings.ReplaceAll(v, `"`, `\"`) + `"`
+}
+
+// HomePaths replaces the cPanel home (/home/<user>, also /home2…) with the
+// CP4 one in text. Only whole path prefixes are replaced: /home/bob does
+// not touch /home/bobby.
+func HomePaths(content, oldHome, newHome string) (string, int) {
+	if oldHome == "" || oldHome == newHome {
+		return content, 0
+	}
+	// The home must end there: a "/" or anything that cannot be part of a
+	// user name (quote, space, end of text).
+	re := regexp.MustCompile(regexp.QuoteMeta(oldHome) + `([^A-Za-z0-9_.\-]|$)`)
+	n := 0
+	out := re.ReplaceAllStringFunc(content, func(m string) string {
+		n++
+		return newHome + strings.TrimPrefix(m, oldHome)
+	})
+	return out, n
+}
+
+var rePHPBinary = regexp.MustCompile(`(^|[\s;&|(])(/usr/local/bin/php|/usr/bin/php|/opt/cpanel/ea-php\d+/root/usr/bin/php(-cgi)?|/opt/alt/php\d+/usr/bin/php(-cgi)?|/usr/local/bin/ea-php\d+|ea-php\d+)(\s|$)`)
+
+// CronCommand adapts a cron command to CP4: the home path and cPanel's PHP
+// binaries ("php" on CP4 is the site's version).
+func CronCommand(cmd, oldHome, newHome string) string {
+	cmd, _ = HomePaths(cmd, oldHome, newHome)
+	for {
+		next := rePHPBinary.ReplaceAllString(cmd, "${1}php${5}")
+		if next == cmd {
+			return cmd
+		}
+		cmd = next
+	}
+}

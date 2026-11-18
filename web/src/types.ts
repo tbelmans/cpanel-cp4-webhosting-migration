@@ -1,0 +1,197 @@
+export type Status =
+  | "PENDING"
+  | "QUEUED"
+  | "PROVISIONING"
+  | "MIGRATING_DATA"
+  | "VERIFYING"
+  | "VERIFIED"
+  | "VERIFICATION_FAILED"
+  | "DNS_UPDATED"
+  | "DNS_MANUAL_REQUIRED"
+  | "COMPLETED_NO_DNS"
+  | "FAILED";
+
+export const ALL_STATUSES: Status[] = [
+  "PENDING",
+  "QUEUED",
+  "PROVISIONING",
+  "MIGRATING_DATA",
+  "VERIFYING",
+  "VERIFIED",
+  "VERIFICATION_FAILED",
+  "DNS_UPDATED",
+  "DNS_MANUAL_REQUIRED",
+  "COMPLETED_NO_DNS",
+  "FAILED",
+];
+
+export type Step = "" | "DISCOVER" | "PROVISION" | "DATA" | "VERIFY" | "DNS";
+export type RetryStep = "PROVISION" | "DATA" | "VERIFY" | "DNS";
+export const RETRY_STEPS: RetryStep[] = ["PROVISION", "DATA", "VERIFY", "DNS"];
+
+export interface Config {
+  dryRun: boolean;
+  /** migration.target_ssh is set up: needed before dry run can be turned off. */
+  targetSshReady: boolean;
+  /** The CP4 API projects are built on (production or staging). */
+  cp4ApiUrl: string;
+  /** migration.smtp is set up. */
+  mailReady: boolean;
+  /** Test mode: every customer mail goes here instead. */
+  mailRedirectTo: string;
+  autoDns: boolean;
+  xeniusNameservers: string[];
+  cp4PanelUrl: string;
+  concurrency: number;
+}
+
+export interface Stats {
+  total: number;
+  pending: number;
+  queued: number;
+  inProgress: number;
+  migrated: number;
+  verified: number;
+  verificationFailed: number;
+  failed: number;
+  dnsManual: number;
+  missingOrg: number;
+  /** Selected PENDING jobs: what "Run batch" takes. */
+  selectedPending: number;
+  /** Migrated, DNS left alone on purpose. */
+  completedNoDns: number;
+  paused: boolean;
+  running: number;
+}
+
+export interface Job {
+  id: number;
+  hostingId: number;
+  domain: string;
+  clientId: number;
+  clientName: string;
+  clientEmail: string;
+  cpanelUser: string;
+  sourceServer: string;
+  cp4OrganisationId: number | null;
+  cp4ProjectId: number | null;
+  cp4WebsiteId: number | null;
+  cp4DemoUrl: string;
+  targetServerIp: string;
+  status: Status;
+  failedStep: Step;
+  errorCode: string;
+  errorMessage: string;
+  nameservers: string[] | null;
+  isXeniusNs: boolean | null;
+  /** Filled once the account was inspected (audit or PROVISION). */
+  report: AccountReport | null;
+  diffScore: number | null;
+  verificationNotes: string;
+  diffPreview: string;
+  attempts: number;
+  /** Cleared for migration: only selected PENDING jobs are queued. */
+  selected: boolean;
+  /** Set when taken off the list: hidden, never queued, kept off by discovery. */
+  removedAt: string | null;
+  /** "removed by an operator" or "no longer active on the legacy platform". */
+  removedReason: string;
+  /** Leave DNS alone after migrating: the job ends in COMPLETED_NO_DNS. */
+  skipDns: boolean;
+  /** Contact language on the legacy platform: "NL", "FR", "EN" or "". */
+  clientLanguage: string;
+  /** When the "change your DNS" mail was last sent, and to whom. */
+  dnsEmailSentAt: string | null;
+  dnsEmailTo: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface JobEvent {
+  id: number;
+  jobId: number;
+  level: "info" | "warn" | "error";
+  step: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface JobList {
+  total: number;
+  jobs: Job[];
+}
+
+export interface JobDetail {
+  job: Job;
+  events: JobEvent[];
+}
+
+export interface ServerSummary {
+  /** "" when the account's server is not known. */
+  server: string;
+  /** In migration.cpanel_servers. */
+  configured: boolean;
+  total: number;
+  selected: number;
+  pending: number;
+  selectedPending: number;
+  inProgress: number;
+  migrated: number;
+  waiting: number;
+  errors: number;
+  missingOrg: number;
+  removed: number;
+}
+
+export interface DnsEmailPreview {
+  to: string;
+  language: string;
+  languages: string[];
+  subject: string;
+  /** The mail as sent, with the logo inlined for the browser. */
+  html: string;
+  text: string;
+  sentAt: string | null;
+  sentTo: string;
+  mailReady: boolean;
+  redirectTo: string;
+}
+
+/** Migration done: live on CP4 (DNS switched or deliberately left alone). */
+export const FINISHED_STATUSES: Status[] = ["DNS_UPDATED", "COMPLETED_NO_DNS"];
+
+/** One page of the visual check: screenshots of the old server and CP4. */
+export interface VisualPage {
+  path: string;
+  /** 0..1: share of the screen that looks the same. */
+  score: number;
+  passed: boolean;
+  skipped: boolean;
+  note?: string;
+  source?: string;
+  target?: string;
+  diff?: string;
+}
+
+export interface VisualResult {
+  checkedAt?: string;
+  threshold?: number;
+  width?: number;
+  height?: number;
+  score?: number;
+  passed?: boolean;
+  pages: VisualPage[];
+}
+
+/** What the account holds besides the main website, and what became of it. */
+export interface AccountReport {
+  sites: { dir: string; domains: string[] | null; main: boolean; componentId?: number; note?: string }[] | null;
+  crons: { schedule: string; command: string; original: string; cronId?: number; status: "planned" | "created" | "failed"; note?: string }[] | null;
+  phpSettings: string[] | null;
+  memoryLimit: string;
+  redirects: string[] | null;
+  homeSizeMb: number;
+  followUps: string[] | null;
+  dnsSwitched: string[] | null;
+}

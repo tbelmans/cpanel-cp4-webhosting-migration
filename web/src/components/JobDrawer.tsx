@@ -1,0 +1,241 @@
+import { useEffect, useState, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../api";
+import type { Config, Job } from "../types";
+import { demoHref, fmtDate, fmtScore } from "../format";
+import { SiteLinks } from "./SiteLinks";
+import { DnsEmailDialog, canMailDns } from "./DnsEmailDialog";
+import { StatusBadge } from "./StatusBadge";
+import { ClientCell, DiffPre } from "./Views";
+import { BUSY, canUpdateDns, useJobActions } from "./actions";
+import { Screenshots } from "./Screenshots";
+import { AccountReportView } from "./AccountReport";
+
+export function JobDrawer({ id, config, onClose }: { id: number; config: Config | undefined; onClose: () => void }) {
+  const q = useQuery({ queryKey: ["job", id], queryFn: () => api.job(id) });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const job = q.data?.job;
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <aside className="drawer" onClick={(e) => e.stopPropagation()} aria-label="Job detail">
+        <header className="drawer-head">
+          <div>
+            <h2>{job?.domain ?? `Job #${id}`}</h2>
+            {job && <StatusBadge status={job.status} />}
+            {job && <SiteLinks job={job} labels />}
+          </div>
+          <button className="link close" onClick={onClose} aria-label="Close">
+            ×
+          </button>
+        </header>
+        {q.isError && <div className="inline-error">{(q.error as Error).message}</div>}
+        {q.isLoading && <p className="muted">Loading…</p>}
+        {job && <Detail job={job} config={config} />}
+        {q.data && (
+          <section>
+            <h3>Event log</h3>
+            <ol className="events">
+              {q.data.events.length === 0 && <li className="muted">No events yet.</li>}
+              {q.data.events.map((e) => (
+                <li key={e.id} className={`ev ev-${e.level}`}>
+                  <span className="ev-time">{fmtDate(e.createdAt)}</span>
+                  <span className="ev-step">{e.step}</span>
+                  <span className="ev-msg">{e.message}</span>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+function Detail({ job, config }: { job: Job; config: Config | undefined }) {
+  const { retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
+  const [mailing, setMailing] = useState(false);
+  const score = fmtScore(job.diffScore);
+  const panel = config?.cp4PanelUrl?.replace(/\/$/, "");
+  const rows: [string, ReactNode][] = [
+    ["Job / hosting", `#${job.id} / hosting ${job.hostingId}`],
+    ["Client", <ClientCell job={job} />],
+    ["Source", `${job.cpanelUser}@${job.sourceServer}`],
+    ["CP4 organisation", job.cp4OrganisationId ?? <span className="warn-text">missing</span>],
+    [
+      "CP4 project",
+      job.cp4ProjectId ? (
+        panel ? (
+          <a href={`${panel}/apps/${job.cp4ProjectId}`} target="_blank" rel="noreferrer">
+            #{job.cp4ProjectId}
+          </a>
+        ) : (
+          `#${job.cp4ProjectId}`
+        )
+      ) : (
+        "—"
+      ),
+    ],
+    ["CP4 website component", job.cp4WebsiteId ?? "—"],
+    [
+      "Demo URL",
+      job.cp4DemoUrl ? (
+        <a href={demoHref(job.cp4DemoUrl)} target="_blank" rel="noreferrer">
+          {job.cp4DemoUrl}
+        </a>
+      ) : (
+        "—"
+      ),
+    ],
+    ["Target IP", <span className="mono">{job.targetServerIp || "—"}</span>],
+    [
+      "Nameservers",
+      job.nameservers?.length ? (
+        <span className="mono small">
+          {job.nameservers.join(", ")} {job.isXeniusNs === true ? "(Xenius)" : job.isXeniusNs === false ? "(external)" : ""}
+        </span>
+      ) : (
+        "—"
+      ),
+    ],
+    ["Diff score", <span className={score.cls}>{score.text}</span>],
+    [
+      "DNS email",
+      job.dnsEmailSentAt ? `sent ${fmtDate(job.dnsEmailSentAt)} to ${job.dnsEmailTo}` : job.isXeniusNs === false ? "not sent" : "—",
+    ],
+    [
+      "Update DNS",
+      <label className="toggle">
+        <input
+          type="checkbox"
+          checked={!!config?.autoDns && !job.skipDns}
+          disabled={!config?.autoDns || skipDns.isPending || job.status === "DNS_UPDATED"}
+          onChange={(e) => skipDns.mutate({ ids: [job.id], skip: !e.target.checked, label: job.domain })}
+        />
+        {!config?.autoDns
+          ? "off: Auto DNS is off" + (job.skipDns ? " (and off for this account)" : "")
+          : job.skipDns
+            ? "off: DNS is left alone after migrating"
+            : "on"}
+      </label>,
+    ],
+    ["Attempts", job.attempts],
+    ["Created / updated", `${fmtDate(job.createdAt)} / ${fmtDate(job.updatedAt)}`],
+    ["Completed", fmtDate(job.completedAt)],
+  ];
+  return (
+    <>
+      <dl className="detail">
+        {rows.map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+      {mailing && <DnsEmailDialog job={job} onClose={() => setMailing(false)} />}
+      <div className="drawer-actions">
+        {canMailDns(job) && (
+          <button className="primary" onClick={() => setMailing(true)}>
+            {job.dnsEmailSentAt ? "Email DNS instructions again" : "Email DNS instructions"}
+          </button>
+        )}
+        {(job.status === "FAILED" || job.status === "VERIFICATION_FAILED") && job.failedStep && job.failedStep !== "DISCOVER" && (
+          <button onClick={() => retry.mutate({ id: job.id, step: job.failedStep as "PROVISION" })} disabled={retry.isPending}>
+            Retry {job.failedStep}
+          </button>
+        )}
+        {job.status === "VERIFICATION_FAILED" && (
+          <button
+            className="warn"
+            onClick={() => confirm(`Force-approve verification for ${job.domain}?`) && approve.mutate(job.id)}
+            disabled={approve.isPending}
+          >
+            Force approve
+          </button>
+        )}
+        {canUpdateDns(job) && (
+          <button
+            className="primary"
+            disabled={updateDns.isPending || !!config?.dryRun}
+            title={config?.dryRun ? "Dry run is on: nothing is changed in CP4" : "Points the domain and www at the CP4 server in the CP4 DNS zone"}
+            onClick={() => confirmUpdateDns(job)}
+          >
+            {updateDns.isPending ? "Updating DNS…" : "Update DNS in CP4"}
+          </button>
+        )}
+        {job.status === "COMPLETED_NO_DNS" && !canUpdateDns(job) && (
+          <button
+            className="primary"
+            disabled={retry.isPending || job.skipDns}
+            title={job.skipDns ? "Turn Update DNS on first" : "Runs the DNS step now"}
+            onClick={() => retry.mutate({ id: job.id, step: "DNS" })}
+          >
+            Run DNS step
+          </button>
+        )}
+        {job.status === "VERIFIED" && !canUpdateDns(job) && (
+          <button className="primary" onClick={() => retry.mutate({ id: job.id, step: "DNS" })} disabled={retry.isPending}>
+            Run DNS step
+          </button>
+        )}
+        {(job.status === "DNS_MANUAL_REQUIRED" || job.status === "VERIFIED") && (
+          <>
+            {job.isXeniusNs !== true && <button onClick={() => copyInstructions(job.id)}>Copy DNS instructions</button>}
+            <button
+              onClick={() => confirm(`Mark DNS for ${job.domain} as manually updated?`) && dnsDone.mutate(job.id)}
+              disabled={dnsDone.isPending}
+            >
+              Mark DNS updated
+            </button>
+          </>
+        )}
+        {job.removedAt ? (
+          <button onClick={() => remove.mutate({ ids: [job.id], removed: false, label: job.domain })} disabled={remove.isPending}>
+            Restore to list
+          </button>
+        ) : (
+          !BUSY.includes(job.status) && (
+            <button
+              className="danger"
+              onClick={() =>
+                confirm(`Remove ${job.domain} from the list? It will not be migrated, and discovery will not add it back. Nothing in CP4 or on the server changes.`) &&
+                remove.mutate({ ids: [job.id], removed: true, label: job.domain })
+              }
+              disabled={remove.isPending}
+            >
+              Remove from list
+            </button>
+          )
+        )}
+      </div>
+      {job.removedAt && <div className="inline-error">Removed from the list on {fmtDate(job.removedAt)}{job.removedReason ? `: ${job.removedReason}` : ""}.</div>}
+      <AccountReportView job={job} />
+      {(job.errorCode || job.errorMessage) && (
+        <section>
+          <h3>Error {job.failedStep && <span className="muted">in {job.failedStep}</span>}</h3>
+          {job.errorCode && <code className="code">{job.errorCode}</code>}
+          {job.errorMessage && <pre className="trace">{job.errorMessage}</pre>}
+        </section>
+      )}
+      {job.verificationNotes && (
+        <section>
+          <h3>Verification notes</h3>
+          <pre className="trace">{job.verificationNotes}</pre>
+        </section>
+      )}
+      <Screenshots job={job} />
+      {job.diffPreview && (
+        <section>
+          <h3>HTML diff preview</h3>
+          <DiffPre text={job.diffPreview} />
+        </section>
+      )}
+    </>
+  );
+}
