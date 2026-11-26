@@ -5,7 +5,7 @@ import { demoHref, fmtDate, fmtScore } from "../format";
 import { JobsTable, Stop, type Column } from "./JobsTable";
 import { StatusBadge, statusLabel } from "./StatusBadge";
 import { SiteLinks } from "./SiteLinks";
-import { DnsEmailDialog, canMailDns } from "./DnsEmailDialog";
+import { DnsEmailDialog, canMailDns, canMailMigrated } from "./DnsEmailDialog";
 import { canUpdateDns, useJobActions } from "./actions";
 import { useHideFinished, withoutFinished } from "./hideFinished";
 import { FINISHED_STATUSES } from "../types";
@@ -90,6 +90,7 @@ export function AllJobsView({ onOpen }: { onOpen: Open }) {
 }
 
 export function MigratedView({ onOpen, config }: { onOpen: Open; config: Config | undefined }) {
+  const [mailJob, setMailJob] = useState<Job | null>(null);
   const columns: Column[] = [
     domainCol,
     { key: "client", header: "Client ID", className: "num", render: (j) => j.clientId },
@@ -116,6 +117,15 @@ export function MigratedView({ onOpen, config }: { onOpen: Open; config: Config 
       header: "",
       render: (j) => (
         <Stop>
+          {canMailMigrated(j) && (
+            <button
+              className={j.migratedEmailSentAt ? "" : "primary"}
+              onClick={() => setMailJob(j)}
+              title={j.migratedEmailSentAt ? `Sent ${fmtDate(j.migratedEmailSentAt)} to ${j.migratedEmailTo}` : "Tell the customer the migration is finished"}
+            >
+              {j.migratedEmailSentAt ? "Email again" : "Email customer"}
+            </button>
+          )}
           <a className="btn" href={`https://${j.domain}`} target="_blank" rel="noreferrer">
             Live site
           </a>
@@ -128,7 +138,12 @@ export function MigratedView({ onOpen, config }: { onOpen: Open; config: Config 
       ),
     },
   ];
-  return <JobsTable statuses={["DNS_UPDATED", "COMPLETED_NO_DNS"]} columns={columns} onOpen={onOpen} empty="Nothing migrated yet." />;
+  return (
+    <>
+      {mailJob && <DnsEmailDialog kind="migrated" job={mailJob} onClose={() => setMailJob(null)} />}
+      <JobsTable statuses={["DNS_UPDATED", "COMPLETED_NO_DNS"]} columns={columns} onOpen={onOpen} empty="Nothing migrated yet." />
+    </>
+  );
 }
 
 function RetryControl({ job }: { job: Job }) {

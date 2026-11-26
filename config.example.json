@@ -12,7 +12,8 @@
   },
   "filter": {
     "email_like": "%foonky%",
-    "email_domains": []
+    "email_domains": [],
+    "exclude_package_ids": []
   },
   "migration": {
     "dry_run": true,
@@ -26,7 +27,7 @@
     "package_type": "cosmos",
     "package_id": 0,
 
-    "xenius_nameservers": ["ns1.xenius.be", "ns2.xenius.be", "ns2.hostedby.be", "ns3.hostedby.eu", "ns4.hostedby.eu"],
+    "xenius_nameservers": ["ns1.xenius.be", "ns2.xenius.be", "ns2.hostedby.be", "ns3.hostedby.eu", "ns4.hostedby.eu", "dns1.xenius.be", "dns2.xenius.be", "dns3.xenius.io"],
     "xenius_ns_min": 2,
     "resolvers": ["1.1.1.1:53", "8.8.8.8:53"],
     "dns_ttl": 300,
@@ -57,6 +58,15 @@
       "reply_to": "support@example.be",
       "bcc": "",
       "redirect_to": ""
+    },
+    "support": {
+      "url": "https://support.example.be",
+      "token": "",
+      "department_id": 0,
+      "status_id": 0,
+      "priority_id": 0,
+      "brand_id": 0,
+      "tag": "dns-update-cpanel-migration"
     },
     "discovery": { "query": "" }
   }

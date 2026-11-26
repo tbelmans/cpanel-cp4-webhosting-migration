@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import type { Job, ServerSummary } from "../types";
@@ -19,12 +19,34 @@ type Show = "all" | "selected" | "unselected" | "removed";
 const key = (s: string) => (s === "" ? "-" : s);
 const label = (s: string) => (s === "" ? "Unknown server" : s);
 
+const CHOSEN_KEY = "cpmigrate.server";
+
+/** The server picked in the list, remembered per browser so a reload keeps it. */
+function useChosenServer(): [string | null, (v: string) => void] {
+  const [chosen, setChosen] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(CHOSEN_KEY);
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    if (chosen === null) return;
+    try {
+      localStorage.setItem(CHOSEN_KEY, chosen);
+    } catch {
+      /* private window: not remembered */
+    }
+  }, [chosen]);
+  return [chosen, setChosen];
+}
+
 export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const servers = useQuery({ queryKey: ["servers"], queryFn: api.servers });
   const list = servers.data?.servers ?? [];
-  const [chosen, setChosen] = useState<string | null>(null);
+  const [chosen, setChosen] = useChosenServer();
   const [show, setShow] = useState<Show>("all");
   const [search, setSearch] = useState("");
   const [hideFinished, setHideFinished] = useHideFinished();

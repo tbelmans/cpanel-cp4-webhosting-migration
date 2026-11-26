@@ -30,6 +30,9 @@ type Worker struct {
 	// dryRun starts as migration.dry_run, or as last set from the
 	// dashboard, which wins.
 	dryRun atomic.Bool
+	// autoMigratedMail starts as migration.auto_migrated_mail, or as last
+	// set from the dashboard, which wins.
+	autoMigratedMail atomic.Bool
 
 	mu      sync.Mutex
 	running map[int]context.CancelFunc
@@ -46,6 +49,10 @@ func New(cfg *config.Config, st *store.Store, c *cp4.Client) *Worker {
 		log.Printf("worker: read dry run setting: %v (using the config file's %v)", err, cfg.IsDryRun())
 	} else if ok {
 		w.dryRun.Store(v == "1")
+	}
+	w.autoMigratedMail.Store(cfg.Migration.AutoMigratedMail)
+	if v, ok, err := st.Setting(settingAutoMigratedMail); err == nil && ok {
+		w.autoMigratedMail.Store(v == "1")
 	}
 	if v, ok, err := st.Setting(settingAutoDNS); err != nil {
 		log.Printf("worker: read auto DNS setting: %v (using the config file's %v)", err, cfg.Migration.AutoDNS)
@@ -285,6 +292,9 @@ func (w *Worker) Process(ctx context.Context, job *store.Job) {
 		if err := w.st.Save(job); err != nil {
 			lg.Error("save: %v", err)
 			return
+		}
+		if job.Status == store.DNSUpdated {
+			w.NotifyMigrated(job.ID)
 		}
 	}
 }

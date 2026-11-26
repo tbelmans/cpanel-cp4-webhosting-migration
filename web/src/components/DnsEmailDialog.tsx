@@ -12,12 +12,20 @@ export function canMailDns(j: Job): boolean {
   return j.isXeniusNs === false && !!j.targetServerIp;
 }
 
+/** Can this job get the "your website has moved" mail? */
+export function canMailMigrated(j: Job): boolean {
+  return j.status === "DNS_UPDATED";
+}
+
 /**
- * Previews and sends the mail that asks a customer to point their DNS at
- * the CP4 server, in the my.xenius.be layout. The preview is the mail
- * itself, rendered by the server.
+ * Previews and sends a customer mail in the my.xenius.be layout: the one
+ * that asks to point DNS at the CP4 server ("dns", the default), or the
+ * one that says the migration is finished ("migrated"). The preview is
+ * the mail itself, rendered by the server.
  */
-export function DnsEmailDialog({ job, onClose }: { job: Job; onClose: () => void }) {
+export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClose: () => void; kind?: "dns" | "migrated" }) {
+  const isDns = kind === "dns";
+  const what = isDns ? "DNS instructions" : "Migration finished mail";
   const qc = useQueryClient();
   const toast = useToast();
   const [to, setTo] = useState(job.clientEmail);
@@ -29,8 +37,8 @@ export function DnsEmailDialog({ job, onClose }: { job: Job; onClose: () => void
   }, [to]);
 
   const preview = useQuery({
-    queryKey: ["dns-email", job.id, debouncedTo, lang],
-    queryFn: () => api.dnsEmailPreview(job.id, debouncedTo, lang),
+    queryKey: [isDns ? "dns-email" : "migrated-email", job.id, debouncedTo, lang],
+    queryFn: () => (isDns ? api.dnsEmailPreview(job.id, debouncedTo, lang) : api.migratedEmailPreview(job.id, debouncedTo, lang)),
     refetchInterval: false,
   });
   useEffect(() => {
@@ -38,9 +46,10 @@ export function DnsEmailDialog({ job, onClose }: { job: Job; onClose: () => void
   }, [lang, preview.data]);
 
   const send = useMutation({
-    mutationFn: () => api.sendDnsEmail(job.id, to.trim(), lang),
+    mutationFn: () => (isDns ? api.sendDnsEmail(job.id, to.trim(), lang) : api.sendMigratedEmail(job.id, to.trim(), lang)),
     onSuccess: (r) => {
-      toast("ok", r.sentTo === to.trim() ? `DNS instructions sent to ${r.sentTo}` : `Test mode: sent to ${r.sentTo} instead of ${to.trim()}`);
+      const ticket = r.ticketCreated ? `; ticket #${r.ticket} opened` : "";
+      toast("ok", (r.sentTo === to.trim() ? `${what} sent to ${r.sentTo}` : `Test mode: sent to ${r.sentTo} instead of ${to.trim()}`) + ticket);
       qc.invalidateQueries();
       onClose();
     },
@@ -52,14 +61,23 @@ export function DnsEmailDialog({ job, onClose }: { job: Job; onClose: () => void
     if (!d) return;
     const again = d.sentAt ? `\n\nAlready sent on ${fmtDate(d.sentAt)} to ${d.sentTo}.` : "";
     const test = d.redirectTo ? `\n\nTest mode: it goes to ${d.redirectTo}, not to the customer.` : "";
-    if (confirm(`Send “${d.subject}” to ${to.trim()}?${again}${test}`)) send.mutate();
+    const ticket = !isDns || !d.ticketReady
+      ? ""
+      : d.redirectTo
+        ? `\n\nA test ticket is opened in the help desk for ${d.redirectTo}.`
+        : d.ticketNumber
+          ? `\n\nTicket #${d.ticketNumber} exists already: no new ticket.`
+          : `\n\nA ticket is opened in the help desk for ${to.trim()}.`;
+    if (confirm(`Send “${d.subject}” to ${to.trim()}?${again}${test}${ticket}`)) send.mutate();
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" role="dialog" aria-label="Send DNS instructions" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" role="dialog" aria-label={`Send ${what.toLowerCase()}`} onClick={(e) => e.stopPropagation()}>
         <header className="modal-head">
-          <h2>DNS instructions for {job.domain}</h2>
+          <h2>
+            {what} for {job.domain}
+          </h2>
           <button className="link close" onClick={onClose} aria-label="Close">
             ×
           </button>
@@ -71,6 +89,17 @@ export function DnsEmailDialog({ job, onClose }: { job: Job; onClose: () => void
         {d?.redirectTo && (
           <div className="notice">
             Test mode (migration.smtp.redirect_to): this mail goes to <b>{d.redirectTo}</b>, not to the customer.
+          </div>
+        )}
+        {isDns && d && d.mailReady && (
+          <div className="notice">
+            {!d.ticketReady
+              ? "No help desk ticket is opened: migration.support (url, token, department_id, status_id, priority_id) is not set in config.json."
+              : d.redirectTo
+                ? `Sending also opens a test ticket in the help desk, for ${d.redirectTo}.`
+                : d.ticketNumber
+                  ? `Help desk ticket #${d.ticketNumber} was opened for this account; sending again does not open another.`
+                  : "Sending also opens a help desk ticket in the customer's name, with this mail as its text."}
           </div>
         )}
         {d?.sentAt && (

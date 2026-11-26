@@ -40,6 +40,8 @@ export interface Config {
   /** Test mode: every customer mail goes here instead. */
   mailRedirectTo: string;
   autoDns: boolean;
+  /** The "migration finished" mail goes out by itself at DNS_UPDATED. */
+  autoMigratedMail: boolean;
   xeniusNameservers: string[];
   cp4PanelUrl: string;
   concurrency: number;
@@ -103,6 +105,12 @@ export interface Job {
   /** When the "change your DNS" mail was last sent, and to whom. */
   dnsEmailSentAt: string | null;
   dnsEmailTo: string;
+  /** Help desk ticket opened with that mail: 0 and "" without one. */
+  dnsTicketId: number;
+  dnsTicketNumber: string;
+  /** When the "migration finished" mail was sent, and to whom. */
+  migratedEmailSentAt: string | null;
+  migratedEmailTo: string;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -156,6 +164,10 @@ export interface DnsEmailPreview {
   sentTo: string;
   mailReady: boolean;
   redirectTo: string;
+  /** The help desk is configured: sending also opens a ticket. */
+  ticketReady: boolean;
+  /** The ticket this account already has, or "". */
+  ticketNumber: string;
 }
 
 /** Migration done: live on CP4 (DNS switched or deliberately left alone). */

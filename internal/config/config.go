@@ -15,6 +15,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/xenius/cpanel-migration/internal/mail"
+	"github.com/xenius/cpanel-migration/internal/supportpal"
 )
 
 type Config struct {
@@ -25,6 +26,10 @@ type Config struct {
 	Filter     struct {
 		EmailLike    string   `json:"email_like"`
 		EmailDomains []string `json:"email_domains"`
+		// ExcludePackageIDs keeps accounts with these legacy hosting
+		// packages (tblsharedhosting.package_id) out of the migration. The
+		// discovery query must return the column package_id.
+		ExcludePackageIDs []int `json:"exclude_package_ids"`
 	} `json:"filter"`
 	Migration Migration `json:"migration"`
 
@@ -148,6 +153,15 @@ type Migration struct {
 	// AutoDNS lets the worker change A/AAAA records for domains on Xenius
 	// nameservers. Off by default: verified jobs then wait in VERIFIED.
 	AutoDNS bool `json:"auto_dns"`
+	// AutoMigratedMail: mail the customer by itself when an account's
+	// migration completes with its DNS on CP4 (DNS_UPDATED). Off: an
+	// operator sends that mail from the dashboard. The dashboard's switch
+	// is stored and wins over this.
+	AutoMigratedMail bool `json:"auto_migrated_mail"`
+	// CustomerPanelURL is where customers manage their hosting, linked in
+	// the "migration finished" mail (default https://my.xenius.be; "-" for
+	// no link).
+	CustomerPanelURL string `json:"customer_panel_url"`
 
 	Concurrency int    `json:"concurrency"` // jobs worked on at once (default 2)
 	Listen      string `json:"listen"`      // dashboard address (default 127.0.0.1:8080)
@@ -161,7 +175,12 @@ type Migration struct {
 	// PackageType finds the shared custom package to build projects from
 	// (default "cosmos"); PackageID overrides the lookup.
 	PackageType string `json:"package_type"`
-	PackageID   int    `json:"package_id"`
+	// OrganisationRole is the CP4 role an organisation needs before a
+	// project can be built from the package (default "KMO": cosmos is a
+	// KMO package). PROVISION adds it to an organisation that lacks it;
+	// "-" turns that off.
+	OrganisationRole string `json:"organisation_role"`
+	PackageID        int    `json:"package_id"`
 
 	XeniusNameservers []string `json:"xenius_nameservers"`
 	// XeniusNSMin: a domain counts as on Xenius nameservers (DNS updated in
@@ -171,7 +190,12 @@ type Migration struct {
 	XeniusNSMin int `json:"xenius_ns_min"`
 	// Resolvers are queried for NS records (default 1.1.1.1:53, 8.8.8.8:53).
 	Resolvers []string `json:"resolvers"`
-	DNSTTL    int      `json:"dns_ttl"` // TTL for the records set at cutover (default 300)
+	// DNSWatchInterval is how often the accounts that wait for the customer
+	// to change DNS are looked at (default "10m"; "-" turns the watch off).
+	// One whose domains now point at CP4 gets its certificate and is
+	// completed.
+	DNSWatchInterval string `json:"dns_watch_interval"`
+	DNSTTL           int    `json:"dns_ttl"` // TTL suggested to customers who change DNS themselves (default 300); CP4 records take the zone's TTL
 
 	VerifyThreshold float64 `json:"verify_threshold"` // default 0.95
 	VerifyTimeout   string  `json:"verify_timeout"`   // default "30s"
@@ -213,11 +237,16 @@ type Migration struct {
 	// SMTP is the account customer mails (DNS instructions) go out through.
 	SMTP mail.Config `json:"smtp"`
 
+	// Support is the SupportPal help desk: a ticket is opened in the
+	// customer's name with every DNS instructions mail. Off while empty.
+	Support supportpal.Config `json:"support"`
+
 	Discovery struct {
 		// Query lists the accounts to migrate. It must return the columns
 		// hosting_id, domain, client_id, cpanel_user, source_server,
 		// cp4_organisation_id, client_name, client_email; client_language
-		// ("NL", "FR", "EN") is optional.
+		// ("NL", "FR", "EN") is optional, and package_id is needed only
+		// with filter.exclude_package_ids.
 		Query string `json:"query"`
 	} `json:"discovery"`
 }
@@ -245,7 +274,8 @@ SELECT h.id                                        AS hosting_id,
        COALESCE(m.level27_organisation_id, 0)      AS cp4_organisation_id,
        TRIM(CONCAT_WS(' ', NULLIF(ct.company, ''), NULLIF(CONCAT_WS(' ', ct.first_name, ct.last_name), ''))) AS client_name,
        COALESCE(c.email, '')                       AS client_email,
-       COALESCE(ct.lang, '')                       AS client_language
+       COALESCE(ct.lang, '')                       AS client_language,
+       h.package_id                                AS package_id
 FROM tblsharedhosting h
 JOIN tblclients c ON c.id = h.client_id
 LEFT JOIN tblcontacts ct ON ct.id = COALESCE(c.contact_id,
@@ -279,6 +309,9 @@ func Load(path string) (*Config, error) {
 	}
 
 	m := &c.Migration
+	if m.Support.Tag == "" {
+		m.Support.Tag = "dns-update-cpanel-migration"
+	}
 	if m.DryRun == nil {
 		t := true
 		m.DryRun = &t
@@ -295,6 +328,18 @@ func Load(path string) (*Config, error) {
 	m.StateDir = c.Path(m.StateDir)
 	if m.PackageType == "" {
 		m.PackageType = "cosmos"
+	}
+	switch m.CustomerPanelURL {
+	case "":
+		m.CustomerPanelURL = "https://my.xenius.be"
+	case "-":
+		m.CustomerPanelURL = ""
+	}
+	switch m.OrganisationRole {
+	case "":
+		m.OrganisationRole = "KMO"
+	case "-":
+		m.OrganisationRole = ""
 	}
 	if len(m.Resolvers) == 0 {
 		m.Resolvers = []string{"1.1.1.1:53", "8.8.8.8:53"}
@@ -376,6 +421,19 @@ var CP4HomeKeep = []string{
 // ScreensDir is where the visual check keeps a job's screenshots.
 func (c *Config) ScreensDir(jobID int) string {
 	return filepath.Join(c.Migration.StateDir, "screens", strconv.Itoa(jobID))
+}
+
+// DNSWatchInterval is the pause between two rounds of the DNS watch; 0
+// when it is turned off.
+func (c *Config) DNSWatchInterval() time.Duration {
+	v := strings.TrimSpace(c.Migration.DNSWatchInterval)
+	if v == "-" {
+		return 0
+	}
+	if d, err := time.ParseDuration(v); err == nil && d >= time.Minute {
+		return d
+	}
+	return 10 * time.Minute
 }
 
 // VerifyTimeout is the HTTP timeout for fetching a site.

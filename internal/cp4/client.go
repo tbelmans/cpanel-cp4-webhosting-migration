@@ -93,6 +93,67 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	return nil
 }
 
+// ---- organisations --------------------------------------------------------
+
+// OrganisationRoles reads an organisation's roles ("Classic", "KMO", …).
+func (c *Client) OrganisationRoles(ctx context.Context, orgID int) ([]string, error) {
+	var out struct {
+		Organisation struct {
+			Roles []string `json:"roles"`
+		} `json:"organisation"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/organisations/%d", orgID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Organisation.Roles, nil
+}
+
+// SetOrganisationRoles replaces an organisation's roles.
+func (c *Client) SetOrganisationRoles(ctx context.Context, orgID int, roles []string) error {
+	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/organisations/%d", orgID), map[string]any{"roles": roles}, nil)
+}
+
+// ---- billing ---------------------------------------------------------------
+
+// BillableDetail is one line of a project's billable item: the package
+// itself (product "custompackage_…", the one with a price) or one of its
+// components.
+type BillableDetail struct {
+	ID          int    `json:"id"`
+	Description string `json:"description"`
+	DtExpires   int64  `json:"dtExpires"` // Unix time the paid period ends
+	Product     struct {
+		ID string `json:"id"`
+	} `json:"product"`
+	ProductPrice struct {
+		Period int `json:"period"` // months
+	} `json:"productPrice"`
+}
+
+// BillableDetails reads the lines of a project's billable item.
+//
+//	GET /apps/{id}/billableitem
+func (c *Client) BillableDetails(ctx context.Context, appID int) ([]BillableDetail, error) {
+	var resp struct {
+		Billableitem struct {
+			Details []BillableDetail `json:"details"`
+		} `json:"billableitem"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/apps/%d/billableitem", appID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Billableitem.Details, nil
+}
+
+// SetBillableDetailExpiry sets when a line's paid period ends, which is
+// when CP4 renews (and invoices) it. The price is left as it is.
+//
+//	PATCH /apps/{id}/billableitem/details/{detail} {"period", "price": "", "dtExpires"}
+func (c *Client) SetBillableDetailExpiry(ctx context.Context, appID, detailID, period int, expires int64) error {
+	body := map[string]any{"period": period, "price": "", "dtExpires": expires}
+	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/apps/%d/billableitem/details/%d", appID, detailID), body, nil)
+}
+
 // ---- packages and root tasks ---------------------------------------------
 
 // SharedPackageID finds the shared custom package of a type ("cosmos").
@@ -164,6 +225,49 @@ func (c *Client) GetRootTask(ctx context.Context, id int) (*RootTask, error) {
 	return &resp.RootTask, nil
 }
 
+// rootTaskFailure says which step of a failed root task went wrong, in
+// CP4's own words. That is all GET /roottasks/{id} has: the reason behind
+// it (e.g. "Missing available shared systemgroup") is only in the failure
+// notification CP4 sends its operators, not in the API.
+func rootTaskFailure(raw json.RawMessage) string {
+	var resp struct {
+		RootTask struct {
+			Tasks []struct {
+				Name   string `json:"name"`
+				Status string `json:"status"`
+				Steps  []struct {
+					Name    string `json:"name"`
+					Status  string `json:"status"`
+					FailMsg struct {
+						EN string `json:"en"`
+					} `json:"failMsg"`
+				} `json:"taskSteps"`
+			} `json:"tasks"`
+		} `json:"rootTask"`
+	}
+	const where = "CP4's API does not give the reason: it is in the failure notification CP4 sends (Slack), under \"The real message\""
+	if err := json.Unmarshal(raw, &resp); err == nil {
+		for _, t := range resp.RootTask.Tasks {
+			for _, st := range t.Steps {
+				if st.Status != "error" {
+					continue
+				}
+				msg := st.FailMsg.EN
+				if msg == "" {
+					msg = "failed"
+				}
+				return fmt.Sprintf("step %q of task %q: %s. %s", st.Name, t.Name, msg, where)
+			}
+		}
+		for _, t := range resp.RootTask.Tasks {
+			if t.Status == "error" {
+				return fmt.Sprintf("task %q failed. %s", t.Name, where)
+			}
+		}
+	}
+	return "no failed step reported. " + where
+}
+
 // WaitRootTask polls a root task until it is done. A task that waits for
 // payment (to_pay) is an error here: the organisation pays in advance.
 //
@@ -181,7 +285,7 @@ func (c *Client) WaitRootTask(ctx context.Context, id int, timeout time.Duration
 			case "done":
 				return rt, nil
 			case "error":
-				return rt, fmt.Errorf("root task %d failed: %s", id, truncate(string(rt.Raw), 1500))
+				return rt, fmt.Errorf("root task %d failed: %s", id, rootTaskFailure(rt.Raw))
 			case "to_pay":
 				return rt, fmt.Errorf("root task %d waits for payment (organisation has pre-payment on)", id)
 			}
@@ -412,7 +516,12 @@ type ComponentURL struct {
 	ID      int    `json:"id"`
 	Content string `json:"content"`
 	Primary bool   `json:"primary"`
-	HTTPS   bool   `json:"https"`
+	// HTTPS is true once a certificate is linked to the URL. Until then the
+	// web server answers on 443 with the machine's own wildcard.
+	HTTPS          bool `json:"https"`
+	SSLForce       bool `json:"sslForce"`
+	HandleDNS      bool `json:"handleDns"`
+	Authentication bool `json:"authentication"`
 }
 
 func (c *Client) ComponentURLs(ctx context.Context, appID, componentID int) ([]ComponentURL, error) {
@@ -433,6 +542,66 @@ func (c *Client) AddURL(ctx context.Context, appID, componentID int, host string
 		"autoSslCertificate": true, "caching": false, "authentication": false, "enableMonitoring": false,
 	}
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("/apps/%d/components/%d/urls", appID, componentID), body, nil)
+}
+
+// ---- certificates -----------------------------------------------------------
+
+// SSLCertificate is a certificate of an app.
+type SSLCertificate struct {
+	ID        int    `json:"id"`
+	Name      string `json:"name"`
+	SSLStatus string `json:"sslStatus"` // "ok" once issued
+	Status    string `json:"status"`    // "creating", "ok", "…failed"
+}
+
+// Failed reports whether CP4 gave up on the certificate.
+func (s SSLCertificate) Failed() bool {
+	return strings.Contains(s.Status, "failed") || strings.Contains(s.SSLStatus, "failed")
+}
+
+func (c *Client) SSLCertificates(ctx context.Context, appID int) ([]SSLCertificate, error) {
+	var resp struct {
+		Certs []SSLCertificate `json:"sslCertificates"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/apps/%d/sslcertificates?limit=100", appID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Certs, nil
+}
+
+func (c *Client) SSLCertificate(ctx context.Context, appID, certID int) (*SSLCertificate, error) {
+	var resp struct {
+		Cert SSLCertificate `json:"sslCertificate"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/apps/%d/sslcertificates/%d", appID, certID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Cert, nil
+}
+
+// RequestLetsEncrypt asks for one Let's Encrypt certificate covering hosts,
+// named after the first. Every host must already resolve to the server:
+// Let's Encrypt validates over http.
+func (c *Client) RequestLetsEncrypt(ctx context.Context, appID int, hosts []string) (int, error) {
+	var resp struct {
+		Cert SSLCertificate `json:"sslCertificate"`
+	}
+	body := map[string]any{"name": hosts[0], "sslType": "letsencrypt", "autoSslCertificateUrls": strings.Join(hosts, ",")}
+	if err := c.do(ctx, http.MethodPost, fmt.Sprintf("/apps/%d/sslcertificates", appID), body, &resp); err != nil {
+		return 0, err
+	}
+	return resp.Cert.ID, nil
+}
+
+// LinkURLCertificate puts a URL on an issued certificate, which is what
+// turns HTTPS on for it: an issued certificate alone changes nothing. CP4
+// validates the whole URL on a PUT, so its other settings are echoed.
+func (c *Client) LinkURLCertificate(ctx context.Context, appID, componentID int, u ComponentURL, certID int) error {
+	body := map[string]any{
+		"content": u.Content, "sslForce": u.SSLForce, "handleDns": u.HandleDNS,
+		"authentication": u.Authentication, "sslCertificate": certID,
+	}
+	return c.do(ctx, http.MethodPut, fmt.Sprintf("/apps/%d/components/%d/urls/%d", appID, componentID, u.ID), body, nil)
 }
 
 // ---- crons ------------------------------------------------------------------
@@ -579,12 +748,14 @@ func (c *Client) FindDomain(ctx context.Context, fullname string) (*Domain, erro
 
 // Record is a DNS record; Name is relative to the zone, "" for the apex.
 type Record struct {
-	ID       int    `json:"id,omitempty"`
-	Type     string `json:"type"`
-	Name     string `json:"name"` // relative to the zone; "" (null in CP4) for the apex
-	Content  string `json:"content"`
-	TTL      int    `json:"ttl,omitempty"`
-	Priority int    `json:"priority,omitempty"` // MX
+	ID      int    `json:"id,omitempty"`
+	Type    string `json:"type"`
+	Name    string `json:"name"` // relative to the zone; "" (null in CP4) for the apex
+	Content string `json:"content"`
+	// TTL is not a record field in CP4 (it refuses one: "extra fields:
+	// ttl"); the zone's TTL applies. Never sent.
+	TTL      int `json:"ttl,omitempty"`
+	Priority int `json:"priority,omitempty"` // MX
 }
 
 func (c *Client) Records(ctx context.Context, domainID int) ([]Record, error) {
@@ -597,25 +768,24 @@ func (c *Client) Records(ctx context.Context, domainID int) ([]Record, error) {
 	return resp.Records, nil
 }
 
-func (c *Client) CreateRecord(ctx context.Context, domainID int, r Record) error {
+// recordBody is the JSON CP4 takes for a record. An MX always carries its
+// priority: 0 is a valid one (cPanel's default) and CP4 refuses an MX
+// without it ("Please choose a priority >= 0").
+func recordBody(r Record) map[string]any {
 	body := map[string]any{"type": r.Type, "name": r.Name, "content": r.Content}
-	if r.Priority > 0 {
+	if r.Type == "MX" || r.Priority > 0 {
 		body["priority"] = r.Priority
 	}
-	if r.TTL > 0 {
-		body["ttl"] = r.TTL
-	}
+	return body
+}
+
+func (c *Client) CreateRecord(ctx context.Context, domainID int, r Record) error {
+	body := recordBody(r)
 	return c.do(ctx, http.MethodPost, fmt.Sprintf("/domains/%d/records", domainID), body, nil)
 }
 
 func (c *Client) UpdateRecord(ctx context.Context, domainID int, r Record) error {
-	body := map[string]any{"type": r.Type, "name": r.Name, "content": r.Content}
-	if r.Priority > 0 {
-		body["priority"] = r.Priority
-	}
-	if r.TTL > 0 {
-		body["ttl"] = r.TTL
-	}
+	body := recordBody(r)
 	return c.do(ctx, http.MethodPut, fmt.Sprintf("/domains/%d/records/%d", domainID, r.ID), body, nil)
 }
 

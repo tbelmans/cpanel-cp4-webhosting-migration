@@ -21,6 +21,9 @@ type Result struct {
 	Removed      int `json:"removed"`      // never started: taken off the list
 	InactiveKept int `json:"inactiveKept"` // migration started: left on the list
 	Restored     int `json:"restored"`     // active again: back on the list
+	// Accounts with an excluded hosting package, never started: taken off
+	// the list.
+	Excluded int `json:"excluded"`
 }
 
 var required = []string{"hosting_id", "domain", "client_id", "cpanel_user", "source_server", "cp4_organisation_id", "client_name", "client_email"}
@@ -40,6 +43,10 @@ func Run(ctx context.Context, db *sql.DB, cfg *config.Config, st *store.Store) (
 		for _, dom := range cfg.Filter.EmailDomains {
 			args = append(args, strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dom), "@")))
 		}
+	}
+	if in, pargs := packageIn(cfg); in != "" {
+		q += " AND (d.package_id IS NULL OR d.package_id NOT " + in + ")"
+		args = append(args, pargs...)
 	}
 	q += " ORDER BY d.hosting_id"
 
@@ -119,26 +126,49 @@ func Run(ctx context.Context, db *sql.DB, cfg *config.Config, st *store.Store) (
 	}
 	// Accounts that are no longer active. Asked without the filter: an
 	// account outside the filter is not inactive.
-	active, err := activeIDs(ctx, db, cfg)
+	active, err := hostingIDs(ctx, db, "SELECT d.hosting_id FROM ("+cfg.Migration.Discovery.Query+") d")
 	if err != nil {
 		return res, err
+	}
+	// Accounts with an excluded package do leave the list, whatever the
+	// email filter says.
+	excluded := map[int]bool{}
+	if in, pargs := packageIn(cfg); in != "" {
+		excluded, err = hostingIDs(ctx, db, "SELECT d.hosting_id FROM ("+cfg.Migration.Discovery.Query+") d WHERE d.package_id "+in, pargs...)
+		if err != nil {
+			return res, err
+		}
 	}
 	if len(active) == 0 {
 		// A query that suddenly returns nothing is far more likely broken
 		// than every account terminated: remove nothing.
 		return res, nil
 	}
-	rec, err := st.ReconcileActive(active)
+	rec, err := st.ReconcileActive(active, excluded)
 	if err != nil {
 		return res, fmt.Errorf("remove inactive accounts: %w", err)
 	}
-	res.Removed, res.InactiveKept, res.Restored = rec.Removed, rec.Kept, rec.Restored
+	res.Removed, res.InactiveKept, res.Restored, res.Excluded = rec.Removed, rec.Kept, rec.Restored, rec.Excluded
 	return res, nil
 }
 
-// activeIDs returns the hosting ids the discovery query lists, unfiltered.
-func activeIDs(ctx context.Context, db *sql.DB, cfg *config.Config) (map[int]bool, error) {
-	rows, err := db.QueryContext(ctx, "SELECT d.hosting_id FROM ("+cfg.Migration.Discovery.Query+") d")
+// packageIn is "IN (?,…)" with its arguments for the excluded hosting
+// packages, or "" without any.
+func packageIn(cfg *config.Config) (string, []any) {
+	ids := cfg.Filter.ExcludePackageIDs
+	if len(ids) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return "IN (?" + strings.Repeat(",?", len(ids)-1) + ")", args
+}
+
+// hostingIDs runs a query that lists hosting ids.
+func hostingIDs(ctx context.Context, db *sql.DB, q string, args ...any) (map[int]bool, error) {
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("active accounts: %w", err)
 	}

@@ -88,6 +88,10 @@ const schema = `CREATE TABLE IF NOT EXISTS migration_jobs (
 	client_language     VARCHAR(8)   NOT NULL DEFAULT '',
 	dns_email_sent_at   DATETIME     NULL,
 	dns_email_to        VARCHAR(255) NOT NULL DEFAULT '',
+	dns_ticket_id       INT          NOT NULL DEFAULT 0,
+	dns_ticket_number   VARCHAR(32)  NOT NULL DEFAULT '',
+	migrated_email_sent_at DATETIME  NULL,
+	migrated_email_to   VARCHAR(255) NOT NULL DEFAULT '',
 	target_json         TEXT         NULL,
 	created_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -265,7 +269,15 @@ type Job struct {
 	// and DNSEmailTo where it went.
 	DNSEmailSentAt *time.Time `json:"dnsEmailSentAt"`
 	DNSEmailTo     string     `json:"dnsEmailTo"`
-	Target         Target     `json:"-"`
+	// DNSTicketID and DNSTicketNumber are the help desk ticket opened with
+	// that mail (0 and "" without one).
+	DNSTicketID     int    `json:"dnsTicketId"`
+	DNSTicketNumber string `json:"dnsTicketNumber"`
+	// MigratedEmailSentAt is when the customer was told the migration is
+	// finished, and MigratedEmailTo where that mail went.
+	MigratedEmailSentAt *time.Time `json:"migratedEmailSentAt"`
+	MigratedEmailTo     string     `json:"migratedEmailTo"`
+	Target              Target     `json:"-"`
 	// Report is Target.Report for the dashboard; nil before the account
 	// was inspected.
 	Report      *Report    `json:"report"`
@@ -332,6 +344,10 @@ func Open(db *sql.DB) (*Store, error) {
 		{"client_language", "ADD COLUMN client_language VARCHAR(8) NOT NULL DEFAULT '' AFTER skip_dns"},
 		{"dns_email_sent_at", "ADD COLUMN dns_email_sent_at DATETIME NULL AFTER client_language"},
 		{"dns_email_to", "ADD COLUMN dns_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER dns_email_sent_at"},
+		{"dns_ticket_id", "ADD COLUMN dns_ticket_id INT NOT NULL DEFAULT 0 AFTER dns_email_to"},
+		{"dns_ticket_number", "ADD COLUMN dns_ticket_number VARCHAR(32) NOT NULL DEFAULT '' AFTER dns_ticket_id"},
+		{"migrated_email_sent_at", "ADD COLUMN migrated_email_sent_at DATETIME NULL AFTER dns_ticket_number"},
+		{"migrated_email_to", "ADD COLUMN migrated_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER migrated_email_sent_at"},
 	} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns
@@ -352,7 +368,7 @@ func (s *Store) DB() *sql.DB { return s.db }
 const jobColumns = `id, hosting_id, domain, client_id, client_name, client_email, cpanel_user, source_server,
 	cp4_organisation_id, cp4_project_id, cp4_website_id, cp4_demo_url, target_server_ip,
 	status, next_step, failed_step, error_code, COALESCE(error_message, ''), COALESCE(nameservers_json, ''),
-	is_xenius_ns, diff_score, COALESCE(verification_notes, ''), COALESCE(diff_preview, ''), attempts, selected, removed_at, removed_reason, skip_dns, client_language, dns_email_sent_at, dns_email_to,
+	is_xenius_ns, diff_score, COALESCE(verification_notes, ''), COALESCE(diff_preview, ''), attempts, selected, removed_at, removed_reason, skip_dns, client_language, dns_email_sent_at, dns_email_to, dns_ticket_id, dns_ticket_number, migrated_email_sent_at, migrated_email_to,
 	COALESCE(target_json, ''), created_at, updated_at, completed_at`
 
 type scanner interface{ Scan(...any) error }
@@ -367,11 +383,12 @@ func scanJob(r scanner) (*Job, error) {
 		completed       sql.NullTime
 		removed         sql.NullTime
 		dnsMail         sql.NullTime
+		migratedMail    sql.NullTime
 	)
 	err := r.Scan(&j.ID, &j.HostingID, &j.Domain, &j.ClientID, &j.ClientName, &j.ClientEmail, &j.CPanelUser, &j.SourceServer,
 		&org, &proj, &web, &j.CP4DemoURL, &j.TargetServerIP,
 		&j.Status, &j.NextStep, &j.FailedStep, &j.ErrorCode, &j.ErrorMessage, &nsJSON,
-		&isX, &score, &j.VerificationNotes, &j.DiffPreview, &j.Attempts, &j.Selected, &removed, &j.RemovedReason, &j.SkipDNS, &j.ClientLanguage, &dnsMail, &j.DNSEmailTo,
+		&isX, &score, &j.VerificationNotes, &j.DiffPreview, &j.Attempts, &j.Selected, &removed, &j.RemovedReason, &j.SkipDNS, &j.ClientLanguage, &dnsMail, &j.DNSEmailTo, &j.DNSTicketID, &j.DNSTicketNumber, &migratedMail, &j.MigratedEmailTo,
 		&tgtJSON, &j.CreatedAt, &j.UpdatedAt, &completed)
 	if err != nil {
 		return nil, err
@@ -390,6 +407,9 @@ func scanJob(r scanner) (*Job, error) {
 	}
 	if dnsMail.Valid {
 		j.DNSEmailSentAt = &dnsMail.Time
+	}
+	if migratedMail.Valid {
+		j.MigratedEmailSentAt = &migratedMail.Time
 	}
 	if removed.Valid {
 		j.RemovedAt = &removed.Time
@@ -749,6 +769,28 @@ func (s *Store) Upsert(d Discovered) (inserted, changed bool, err error) {
 	return n == 1, n == 2, nil // MySQL: 1 = inserted, 2 = updated, 0 = unchanged
 }
 
+// LegacyExpiration is the date the account is paid until on the legacy
+// platform (tblsharedhosting.expiration_date, in the same database). ok is
+// false when the account has none.
+func (s *Store) LegacyExpiration(hostingID int) (date time.Time, ok bool, err error) {
+	var v sql.NullString
+	err = s.db.QueryRow(`SELECT expiration_date FROM tblsharedhosting WHERE id = ?`, hostingID).Scan(&v)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if len(v.String) < 10 {
+		return time.Time{}, false, nil
+	}
+	date, err = time.Parse("2006-01-02", v.String[:10])
+	if err != nil || date.Year() < 2000 {
+		return time.Time{}, false, nil // 0000-00-00 and the like
+	}
+	return date, true, nil
+}
+
 func nullStr(s string) any {
 	if s == "" {
 		return nil
@@ -785,6 +827,15 @@ func (s *Store) Save(j *Job) error {
 	return err
 }
 
+// SaveTarget stores only a job's target (what was built in CP4 and the
+// account report), leaving its status alone: for work that runs next to
+// the queue and the operator.
+func (s *Store) SaveTarget(id int, t Target) error {
+	tgt, _ := json.Marshal(t)
+	_, err := s.db.Exec(`UPDATE migration_jobs SET target_json = ? WHERE id = ?`, string(tgt), id)
+	return err
+}
+
 // Transition changes a job's status only when it is in one of from; it
 // reports whether it did. Used for operator actions that race the worker.
 func (s *Store) Transition(id int, from []string, to, nextStep string) (bool, error) {
@@ -801,7 +852,8 @@ func (s *Store) Transition(id int, from []string, to, nextStep string) (bool, er
 	return n == 1, nil
 }
 
-// MarkDNSDone records that the operator moved DNS by hand.
+// MarkDNSDone records that DNS was moved outside the DNS step: by the
+// operator's word, or seen by the DNS watch.
 func (s *Store) MarkDNSDone(id int) (bool, error) {
 	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'DNS_UPDATED', next_step = 'DONE', failed_step = '',
 		error_code = '', error_message = NULL, completed_at = NOW()
@@ -908,6 +960,7 @@ func (s *Store) Events(jobID int) ([]Event, error) {
 const (
 	ReasonOperator = "removed by an operator"
 	ReasonInactive = "no longer active on the legacy platform"
+	ReasonExcluded = "hosting package excluded from the migration (filter.exclude_package_ids)"
 )
 
 // Reconciled counts what ReconcileActive did.
@@ -915,6 +968,7 @@ type Reconciled struct {
 	Removed  int // inactive, nothing done in CP4 yet: taken off the list
 	Restored int // removed for being inactive, active again: back on the list
 	Kept     int // inactive but already (partly) migrated: left on the list
+	Excluded int // excluded package, nothing done in CP4 yet: taken off the list
 }
 
 // untouched reports whether a job has done nothing in CP4 yet: pending, or
@@ -929,7 +983,12 @@ func untouched(status, failedStep string) bool {
 // get a warning in their log, once — terminating the old account after a
 // migration is expected. Accounts removed for being inactive that are
 // active again come back. Accounts an operator removed are left alone.
-func (s *Store) ReconcileActive(active map[int]bool) (Reconciled, error) {
+//
+// excluded are the active accounts the config keeps out of the migration
+// (their hosting package). They are treated the same way under their own
+// reason: removed when never started, kept with a warning when started,
+// back on the list once the exclusion is lifted.
+func (s *Store) ReconcileActive(active, excluded map[int]bool) (Reconciled, error) {
 	var r Reconciled
 	rows, err := s.db.Query(`SELECT id, hosting_id, status, failed_step, removed_at IS NOT NULL, removed_reason FROM migration_jobs`)
 	if err != nil {
@@ -953,22 +1012,34 @@ func (s *Store) ReconcileActive(active map[int]bool) (Reconciled, error) {
 	if err := rows.Err(); err != nil {
 		return r, err
 	}
-	const warning = "no longer active on the legacy platform; kept on the list because its migration has started"
 	for _, x := range all {
+		gone := !active[x.hosting]
+		out := gone || excluded[x.hosting]
+		reason := ReasonInactive
+		if !gone {
+			reason = ReasonExcluded
+		}
+		warning := reason + "; kept on the list because its migration has started"
 		switch {
-		case !x.removed && !active[x.hosting] && untouched(x.status, x.step):
+		case !x.removed && out && untouched(x.status, x.step):
 			res, err := s.db.Exec(`UPDATE migration_jobs SET removed_at = NOW(), removed_reason = ?, selected = 0
 				WHERE id = ? AND removed_at IS NULL AND (status = 'PENDING' OR (status = 'FAILED' AND failed_step = 'DISCOVER'))`,
-				ReasonInactive, x.id)
+				reason, x.id)
 			if err != nil {
 				return r, err
 			}
 			if n, _ := res.RowsAffected(); n == 1 {
-				r.Removed++
-				_ = s.AddEvent(x.id, "info", StepDiscover, ReasonInactive+": removed from the list")
+				if gone {
+					r.Removed++
+				} else {
+					r.Excluded++
+				}
+				_ = s.AddEvent(x.id, "info", StepDiscover, reason+": removed from the list")
 			}
-		case !x.removed && !active[x.hosting]:
-			r.Kept++
+		case !x.removed && out:
+			if gone {
+				r.Kept++
+			}
 			var n int
 			if err := s.db.QueryRow(`SELECT COUNT(*) FROM migration_job_events WHERE job_id = ? AND message = ?`, x.id, warning).Scan(&n); err != nil {
 				return r, err
@@ -976,12 +1047,16 @@ func (s *Store) ReconcileActive(active map[int]bool) (Reconciled, error) {
 			if n == 0 {
 				_ = s.AddEvent(x.id, "warn", StepDiscover, warning)
 			}
-		case x.removed && x.why == ReasonInactive && active[x.hosting]:
+		case x.removed && (x.why == ReasonInactive || x.why == ReasonExcluded) && !out:
 			if _, err := s.db.Exec(`UPDATE migration_jobs SET removed_at = NULL, removed_reason = '' WHERE id = ?`, x.id); err != nil {
 				return r, err
 			}
 			r.Restored++
-			_ = s.AddEvent(x.id, "info", StepDiscover, "active again on the legacy platform: back on the list")
+			note := "active again on the legacy platform: back on the list"
+			if x.why == ReasonExcluded {
+				note = "hosting package no longer excluded: back on the list"
+			}
+			_ = s.AddEvent(x.id, "info", StepDiscover, note)
 		}
 	}
 	return r, nil
@@ -990,6 +1065,19 @@ func (s *Store) ReconcileActive(active map[int]bool) (Reconciled, error) {
 // MarkDNSEmailSent records that the customer was mailed to change DNS.
 func (s *Store) MarkDNSEmailSent(id int, to string) error {
 	_, err := s.db.Exec(`UPDATE migration_jobs SET dns_email_sent_at = UTC_TIMESTAMP(), dns_email_to = ? WHERE id = ?`, to, id)
+	return err
+}
+
+// MarkMigratedEmailSent records that the customer was told the migration
+// is finished.
+func (s *Store) MarkMigratedEmailSent(id int, to string) error {
+	_, err := s.db.Exec(`UPDATE migration_jobs SET migrated_email_sent_at = UTC_TIMESTAMP(), migrated_email_to = ? WHERE id = ?`, to, id)
+	return err
+}
+
+// MarkDNSTicket records the help desk ticket opened for the DNS change.
+func (s *Store) MarkDNSTicket(id, ticketID int, number string) error {
+	_, err := s.db.Exec(`UPDATE migration_jobs SET dns_ticket_id = ?, dns_ticket_number = ? WHERE id = ?`, ticketID, number, id)
 	return err
 }
 

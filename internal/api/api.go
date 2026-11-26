@@ -20,6 +20,7 @@ import (
 	"github.com/xenius/cpanel-migration/internal/discovery"
 	"github.com/xenius/cpanel-migration/internal/mail"
 	"github.com/xenius/cpanel-migration/internal/store"
+	"github.com/xenius/cpanel-migration/internal/supportpal"
 	"github.com/xenius/cpanel-migration/internal/worker"
 )
 
@@ -46,6 +47,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/jobs/remove", s.removeJobs)
 	mux.HandleFunc("GET /api/jobs/{id}/dns-email", s.dnsEmailPreview)
 	mux.HandleFunc("POST /api/jobs/{id}/dns-email", s.dnsEmailSend)
+	mux.HandleFunc("GET /api/jobs/{id}/migrated-email", s.migratedEmailPreview)
+	mux.HandleFunc("POST /api/jobs/{id}/migrated-email", s.migratedEmailSend)
 	mux.HandleFunc("POST /api/jobs/skip-dns", s.skipDNS)
 	mux.HandleFunc("GET /api/jobs/{id}", s.getJob)
 	mux.HandleFunc("GET /api/jobs/{id}/dns-instructions", s.dnsInstructions)
@@ -60,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/queue/pause", s.pause)
 	mux.HandleFunc("POST /api/settings/auto-dns", s.setAutoDNS)
 	mux.HandleFunc("POST /api/settings/dry-run", s.setDryRun)
+	mux.HandleFunc("POST /api/settings/auto-migrated-mail", s.setAutoMigratedMail)
 	mux.HandleFunc("POST /api/queue/resume", s.resume)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such endpoint")
@@ -158,7 +162,9 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		"cp4ApiUrl":         s.cfg.CP4.APIURL,
 		"mailReady":         s.cfg.Migration.SMTP.Ready(),
 		"mailRedirectTo":    s.cfg.Migration.SMTP.RedirectTo,
+		"ticketReady":       s.cfg.Migration.Support.Ready(),
 		"autoDns":           s.wk.AutoDNS(),
+		"autoMigratedMail":  s.wk.AutoMigratedMail(),
 		"xeniusNameservers": ns,
 		"cp4PanelUrl":       strings.TrimRight(s.cfg.Migration.CP4PanelURL, "/"),
 		"concurrency":       s.cfg.Migration.Concurrency,
@@ -275,7 +281,13 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "this client has no CP4 organisation: import it, then run discovery again")
 		return
 	}
-	s.transition(w, id, retryable, store.Queued, step, "retry from "+step+" requested")
+	from := retryable
+	if step == store.StepDNS {
+		// A finished job may run the DNS step again: it changes nothing that
+		// is already right and requests a certificate that is still missing.
+		from = append(slices.Clone(retryable), store.DNSUpdated)
+	}
+	s.transition(w, id, from, store.Queued, step, "retry from "+step+" requested")
 }
 
 func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
@@ -327,6 +339,8 @@ func (s *Server) dnsDone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.st.AddEvent(id, "info", "OPERATOR", "DNS marked as updated by hand")
+	// Not in the request: SMTP may take a while.
+	go s.wk.NotifyMigrated(id)
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }
 
@@ -545,6 +559,86 @@ func (s *Server) setAutoDNS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"autoDns": s.wk.AutoDNS()})
 }
 
+func (s *Server) setAutoMigratedMail(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decode(r, &body); err != nil || body.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, `send {"enabled": true|false}`)
+		return
+	}
+	if *body.Enabled && !s.cfg.Migration.SMTP.Ready() {
+		writeErr(w, http.StatusConflict, "mail is not configured (migration.smtp host and from)")
+		return
+	}
+	if err := s.wk.SetAutoMigratedMail(*body.Enabled); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"autoMigratedMail": s.wk.AutoMigratedMail()})
+}
+
+// migratedEmailJob loads a job that may get the "your website has moved"
+// mail: its migration is complete and its DNS points at CP4.
+func (s *Server) migratedEmailJob(w http.ResponseWriter, r *http.Request) (*store.Job, bool) {
+	id, ok := pathID(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return nil, false
+	}
+	job, err := s.st.Get(id)
+	if err != nil {
+		s.fail(w, err)
+		return nil, false
+	}
+	if job.Status != store.DNSUpdated {
+		writeErr(w, http.StatusConflict, "job is "+job.Status+"; this mail is for accounts whose migration is complete with DNS on CP4 (DNS_UPDATED)")
+		return nil, false
+	}
+	return job, true
+}
+
+func (s *Server) migratedEmailPreview(w http.ResponseWriter, r *http.Request) {
+	job, ok := s.migratedEmailJob(w, r)
+	if !ok {
+		return
+	}
+	m, to, lang, err := s.wk.MigratedMail(job, r.URL.Query().Get("to"), r.URL.Query().Get("lang"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"to": to, "language": lang, "languages": mail.Languages,
+		"subject": m.Subject, "html": mail.PreviewHTML(m.HTML), "text": m.Text,
+		"sentAt": job.MigratedEmailSentAt, "sentTo": job.MigratedEmailTo,
+		"mailReady": s.cfg.Migration.SMTP.Ready(), "redirectTo": s.cfg.Migration.SMTP.RedirectTo,
+		"ticketReady": false, "ticketNumber": "",
+	})
+}
+
+func (s *Server) migratedEmailSend(w http.ResponseWriter, r *http.Request) {
+	job, ok := s.migratedEmailJob(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		To       string `json:"to"`
+		Language string `json:"language"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sentTo, err := s.wk.SendMigratedMail(job, strings.TrimSpace(body.To), body.Language, "OPERATOR")
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	job, _ = s.st.Get(job.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"job": job, "sentTo": sentTo, "ticket": "", "ticketCreated": false})
+}
+
 // targetSSHReady reports whether the key the worker logs in on CP4 servers
 // with is configured: without it a live run fails at the DATA step.
 func (s *Server) targetSSHReady() bool {
@@ -629,6 +723,7 @@ func (s *Server) dnsEmailPreview(w http.ResponseWriter, r *http.Request) {
 		"subject": m.Subject, "html": mail.PreviewHTML(m.HTML), "text": m.Text,
 		"sentAt": job.DNSEmailSentAt, "sentTo": job.DNSEmailTo,
 		"mailReady": s.cfg.Migration.SMTP.Ready(), "redirectTo": s.cfg.Migration.SMTP.RedirectTo,
+		"ticketReady": s.cfg.Migration.Support.Ready(), "ticketNumber": job.DNSTicketNumber,
 	})
 }
 
@@ -654,10 +749,50 @@ func (s *Server) dnsEmailSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "no recipient: this client has no email address")
 		return
 	}
-	sentTo, err := mail.Send(s.cfg.Migration.SMTP, m)
+	smtp := s.cfg.Migration.SMTP
+	if !smtp.Ready() {
+		writeErr(w, http.StatusConflict, "mail is not configured (migration.smtp host and from)")
+		return
+	}
+	// The ticket comes first: when the help desk refuses it nothing was
+	// mailed yet and the operator can simply send again. One ticket per
+	// account: sending the mail again does not open a second one.
+	ticket := job.DNSTicketNumber
+	ticketCreated := false
+	if sup := s.cfg.Migration.Support; sup.Ready() && (ticket == "" || smtp.RedirectTo != "") {
+		t := supportpal.Ticket{UserEmail: to, UserName: job.ClientName, Subject: m.Subject, Text: m.Text}
+		if smtp.RedirectTo != "" {
+			// Test mode, as for the mail: not in the customer's name.
+			t = supportpal.Ticket{UserEmail: smtp.RedirectTo, Subject: "[TEST → " + to + "] " + m.Subject, Text: m.Text}
+		}
+		tk, err := supportpal.CreateTicket(r.Context(), sup, t)
+		if err != nil {
+			_ = s.st.AddEvent(job.ID, "error", "OPERATOR", "help desk ticket for the DNS change failed, nothing mailed: "+err.Error())
+			writeErr(w, http.StatusBadGateway, err.Error()+" — nothing was mailed")
+			return
+		}
+		ticket, ticketCreated = tk.Number, true
+		tnote := fmt.Sprintf("help desk ticket #%s opened for %s", tk.Number, t.UserEmail)
+		if tk.Warning != "" {
+			_ = s.st.AddEvent(job.ID, "warn", "OPERATOR", "help desk ticket #"+tk.Number+": "+tk.Warning)
+		}
+		if smtp.RedirectTo != "" {
+			tnote += " — test mode, not in the customer's name"
+		} else if err := s.st.MarkDNSTicket(job.ID, tk.ID, tk.Number); err != nil {
+			s.fail(w, err)
+			return
+		}
+		_ = s.st.AddEvent(job.ID, "info", "OPERATOR", tnote)
+		log.Printf("job %d %s: %s", job.ID, job.Domain, tnote)
+	}
+	sentTo, err := mail.Send(smtp, m)
 	if err != nil {
-		_ = s.st.AddEvent(job.ID, "error", "OPERATOR", "DNS instructions mail to "+to+" failed: "+err.Error())
-		writeErr(w, http.StatusBadGateway, err.Error())
+		msg := "DNS instructions mail to " + to + " failed: " + err.Error()
+		if ticketCreated {
+			msg += fmt.Sprintf(" (ticket #%s was opened; send again to mail the customer)", ticket)
+		}
+		_ = s.st.AddEvent(job.ID, "error", "OPERATOR", msg)
+		writeErr(w, http.StatusBadGateway, msg)
 		return
 	}
 	note := fmt.Sprintf("DNS instructions mailed to %s (%s)", to, lang)
@@ -670,5 +805,5 @@ func (s *Server) dnsEmailSend(w http.ResponseWriter, r *http.Request) {
 	_ = s.st.AddEvent(job.ID, "info", "OPERATOR", note)
 	log.Printf("job %d %s: %s", job.ID, job.Domain, note)
 	job, _ = s.st.Get(job.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"job": job, "sentTo": sentTo})
+	writeJSON(w, http.StatusOK, map[string]any{"job": job, "sentTo": sentTo, "ticket": ticket, "ticketCreated": ticketCreated})
 }

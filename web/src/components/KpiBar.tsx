@@ -16,7 +16,8 @@ export function KpiBar({ config }: { config: Config | undefined }) {
       const inactive = [
         r.removed && `${r.removed} no longer active, removed`,
         r.inactiveKept && `${r.inactiveKept} no longer active but already migrating, kept`,
-        r.restored && `${r.restored} active again, back`,
+        r.restored && `${r.restored} back on the list`,
+        r.excluded && `${r.excluded} with an excluded package, removed`,
       ].filter(Boolean);
       toast("ok", `Discovery: ${r.found} active accounts, ${r.inserted} new, ${r.updated} updated${inactive.length ? "; " + inactive.join(", ") : ""}`);
       qc.invalidateQueries();
@@ -39,6 +40,29 @@ export function KpiBar({ config }: { config: Config | undefined }) {
     },
     onError: (e: Error) => toast("error", e.message),
   });
+  const autoMail = useMutation({
+    mutationFn: (on: boolean) => api.setAutoMigratedMail(on),
+    onSuccess: (r) => {
+      toast("ok", r.autoMigratedMail ? "Auto mail turned on: customers are mailed when their migration completes" : "Auto mail turned off");
+      qc.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (e: Error) => toast("error", e.message),
+  });
+  const flipAutoMail = () => {
+    if (!config) return;
+    const on = !config.autoMigratedMail;
+    if (
+      on &&
+      !confirm(
+        "Turn the automatic “migration finished” mail ON?\n\n" +
+          "Every account whose migration completes with its DNS on CP4 then gets that mail by itself, once" +
+          (config.mailRedirectTo ? `\n\nTest mode is on: the mails go to ${config.mailRedirectTo}, not to customers.` : ", sent to the customer.") +
+          "\n\nAccounts that are already migrated are not mailed: use the button in the Migrated tab for those.",
+      )
+    )
+      return;
+    autoMail.mutate(on);
+  };
   const dryRun = useMutation({
     mutationFn: (on: boolean) => api.setDryRun(on),
     onSuccess: (r) => {
@@ -151,6 +175,26 @@ export function KpiBar({ config }: { config: Config | undefined }) {
                 <span className="switch-knob" />
               </span>
               Auto DNS: {config.autoDns ? "on" : "off"}
+            </button>
+          )}
+          {config && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={config.autoMigratedMail}
+              className={`switch ${config.autoMigratedMail ? "switch-on" : ""}`}
+              onClick={flipAutoMail}
+              disabled={autoMail.isPending}
+              title={
+                config.autoMigratedMail
+                  ? "Customers are mailed by themselves when their migration completes with DNS on CP4. Click to turn off."
+                  : "The “migration finished” mail is only sent from the Migrated tab or the job panel. Click to send it automatically."
+              }
+            >
+              <span className="switch-track">
+                <span className="switch-knob" />
+              </span>
+              Auto mail: {config.autoMigratedMail ? "on" : "off"}
             </button>
           )}
           {s && (

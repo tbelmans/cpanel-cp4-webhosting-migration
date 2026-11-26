@@ -4,7 +4,7 @@ import { api } from "../api";
 import type { Config, Job } from "../types";
 import { demoHref, fmtDate, fmtScore } from "../format";
 import { SiteLinks } from "./SiteLinks";
-import { DnsEmailDialog, canMailDns } from "./DnsEmailDialog";
+import { DnsEmailDialog, canMailDns, canMailMigrated } from "./DnsEmailDialog";
 import { StatusBadge } from "./StatusBadge";
 import { ClientCell, DiffPre } from "./Views";
 import { BUSY, canUpdateDns, useJobActions } from "./actions";
@@ -60,6 +60,7 @@ export function JobDrawer({ id, config, onClose }: { id: number; config: Config 
 function Detail({ job, config }: { job: Job; config: Config | undefined }) {
   const { retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
   const [mailing, setMailing] = useState(false);
+  const [mailingDone, setMailingDone] = useState(false);
   const score = fmtScore(job.diffScore);
   const panel = config?.cp4PanelUrl?.replace(/\/$/, "");
   const rows: [string, ReactNode][] = [
@@ -108,6 +109,11 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
       "DNS email",
       job.dnsEmailSentAt ? `sent ${fmtDate(job.dnsEmailSentAt)} to ${job.dnsEmailTo}` : job.isXeniusNs === false ? "not sent" : "—",
     ],
+    ["DNS ticket", job.dnsTicketNumber ? `#${job.dnsTicketNumber}` : "—"],
+    [
+      "Migrated email",
+      job.migratedEmailSentAt ? `sent ${fmtDate(job.migratedEmailSentAt)} to ${job.migratedEmailTo}` : job.status === "DNS_UPDATED" ? "not sent" : "—",
+    ],
     [
       "Update DNS",
       <label className="toggle">
@@ -139,10 +145,16 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
         ))}
       </dl>
       {mailing && <DnsEmailDialog job={job} onClose={() => setMailing(false)} />}
+      {mailingDone && <DnsEmailDialog kind="migrated" job={job} onClose={() => setMailingDone(false)} />}
       <div className="drawer-actions">
         {canMailDns(job) && (
           <button className="primary" onClick={() => setMailing(true)}>
             {job.dnsEmailSentAt ? "Email DNS instructions again" : "Email DNS instructions"}
+          </button>
+        )}
+        {canMailMigrated(job) && (
+          <button className={job.migratedEmailSentAt ? "" : "primary"} onClick={() => setMailingDone(true)}>
+            {job.migratedEmailSentAt ? "Email “migration finished” again" : "Email “migration finished”"}
           </button>
         )}
         {(job.status === "FAILED" || job.status === "VERIFICATION_FAILED") && job.failedStep && job.failedStep !== "DISCOVER" && (

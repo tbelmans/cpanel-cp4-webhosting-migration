@@ -73,10 +73,19 @@ export const api = {
     return request<DnsEmailPreview>(`/jobs/${id}/dns-email?${p.toString()}`);
   },
   sendDnsEmail: (id: number, to: string, language: string) =>
-    post<{ job: Job; sentTo: string }>(`/jobs/${id}/dns-email`, { to, language }),
+    post<{ job: Job; sentTo: string; ticket: string; ticketCreated: boolean }>(`/jobs/${id}/dns-email`, { to, language }),
+  migratedEmailPreview: (id: number, to: string, lang: string) => {
+    const p = new URLSearchParams();
+    if (to) p.set("to", to);
+    if (lang) p.set("lang", lang);
+    return request<DnsEmailPreview>(`/jobs/${id}/migrated-email?${p.toString()}`);
+  },
+  sendMigratedEmail: (id: number, to: string, language: string) =>
+    post<{ job: Job; sentTo: string; ticket: string; ticketCreated: boolean }>(`/jobs/${id}/migrated-email`, { to, language }),
+  setAutoMigratedMail: (enabled: boolean) => post<{ autoMigratedMail: boolean }>("/settings/auto-migrated-mail", { enabled }),
   job: (id: number) => request<JobDetail>(`/jobs/${id}`),
   discover: () =>
-    post<{ found: number; inserted: number; updated: number; removed: number; inactiveKept: number; restored: number }>("/discover"),
+    post<{ found: number; inserted: number; updated: number; removed: number; inactiveKept: number; restored: number; excluded: number }>("/discover"),
   runBatch: (body: { limit?: number; ids?: number[] }) => post<{ queued: number }>("/queue/run", body),
   setDryRun: (enabled: boolean) => post<{ dryRun: boolean }>("/settings/dry-run", { enabled }),
   setAutoDns: (enabled: boolean) => post<{ autoDns: boolean }>("/settings/auto-dns", { enabled }),

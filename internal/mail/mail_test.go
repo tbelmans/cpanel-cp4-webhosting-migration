@@ -133,3 +133,25 @@ func TestSendThroughSMTP(t *testing.T) {
 		}
 	}
 }
+
+func TestMigratedRender(t *testing.T) {
+	for _, lang := range Languages {
+		m, err := Migrated{To: "jan@example.be", ClientName: "Jan <b>", Domain: "example.be", PanelURL: "my.xenius.be", Language: lang}.Render()
+		if err != nil {
+			t.Fatal(lang, err)
+		}
+		if !strings.Contains(m.Subject, "example.be") || !strings.Contains(m.Text, "https://my.xenius.be") || !strings.Contains(m.HTML, `href="https://my.xenius.be"`) {
+			t.Errorf("%s: domain or panel link missing (subject %q)", lang, m.Subject)
+		}
+		if strings.Contains(m.HTML, "Jan <b>") {
+			t.Errorf("%s: client name not escaped", lang)
+		}
+	}
+	m, _ := Migrated{Domain: "example.be"}.Render()
+	if strings.Contains(m.Text, "http") || strings.Contains(m.HTML, "padding:13px 26px") {
+		t.Error("panel link or button rendered without a panel URL")
+	}
+	if _, err := (Migrated{}).Render(); err == nil {
+		t.Error("no error without a domain")
+	}
+}

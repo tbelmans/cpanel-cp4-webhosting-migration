@@ -118,7 +118,7 @@ Examples:
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("%d account(s) found: %d new, %d updated; no longer active: %d removed, %d kept (migration started), %d back\n", res.Found, res.Inserted, res.Updated, res.Removed, res.InactiveKept, res.Restored)
+		fmt.Printf("%d account(s) found: %d new, %d updated; no longer active: %d removed, %d kept (migration started), %d back; excluded package: %d removed\n", res.Found, res.Inserted, res.Updated, res.Removed, res.InactiveKept, res.Restored, res.Excluded)
 		printStatus(st)
 	case "audit":
 		audit(ctx, cfg, db, st, client)
@@ -152,6 +152,7 @@ func serve(ctx context.Context, cfg *config.Config, db *sql.DB, st *store.Store,
 		wk.Run(ctx)
 		close(done)
 	}()
+	go wk.WatchDNS(ctx)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -195,7 +196,7 @@ func audit(ctx context.Context, cfg *config.Config, db *sql.DB, st *store.Store,
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("%d account(s) found: %d new, %d updated; no longer active: %d removed, %d kept (migration started), %d back\n", res.Found, res.Inserted, res.Updated, res.Removed, res.InactiveKept, res.Restored)
+	fmt.Printf("%d account(s) found: %d new, %d updated; no longer active: %d removed, %d kept (migration started), %d back; excluded package: %d removed\n", res.Found, res.Inserted, res.Updated, res.Removed, res.InactiveKept, res.Restored, res.Excluded)
 	wk := worker.New(cfg, st, client)
 	wk.ForceDryRun()
 	for offset := 0; ctx.Err() == nil; {

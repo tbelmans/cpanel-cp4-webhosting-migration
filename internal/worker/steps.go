@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math/big"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -143,6 +146,33 @@ func password() string {
 
 // ---- PROVISION -------------------------------------------------------------
 
+// ensureOrgRole gives the organisation the role the package needs (CP4
+// refuses to build a KMO package for an organisation without the KMO
+// role) and keeps the roles it has. With write off (the audit) it only
+// says what it would do.
+func (w *Worker) ensureOrgRole(ctx context.Context, org int, write bool, lg *jobLog) error {
+	role := w.cfg.Migration.OrganisationRole
+	if role == "" {
+		return nil
+	}
+	roles, err := w.cp4.OrganisationRoles(ctx, org)
+	if err != nil {
+		return fail(store.CodeProvision, "roles of organisation %d: %v", org, err)
+	}
+	if slices.Contains(roles, role) {
+		return nil
+	}
+	if !write {
+		lg.Info("organisation %d lacks the role %s (has: %s): it would be added", org, role, strings.Join(roles, ", "))
+		return nil
+	}
+	if err := w.cp4.SetOrganisationRoles(ctx, org, append(slices.Clone(roles), role)); err != nil {
+		return fail(store.CodeProvision, "add role %s to organisation %d: %v", role, org, err)
+	}
+	lg.Info("role %s added to organisation %d (it had: %s)", role, org, strings.Join(roles, ", "))
+	return nil
+}
+
 func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) error {
 	if job.CP4OrganisationID == nil {
 		return fail(store.CodeMissingOrg, "client %d has no CP4 organisation", job.ClientID)
@@ -186,6 +216,9 @@ func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) erro
 		if err != nil {
 			return err
 		}
+		if err := w.ensureOrgRole(ctx, org, true, lg); err != nil {
+			return err
+		}
 		lg.Info("building project %q from package %d for organisation %d", job.Domain, pkg, org)
 		rtID, err := w.cp4.CreateRootTask(ctx, pkg, org, job.Domain)
 		if err != nil {
@@ -217,6 +250,7 @@ func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) erro
 		lg.Info("project built: app %d", t.AppID)
 	}
 	job.CP4ProjectID = &t.AppID
+	w.setBillingEnd(ctx, job, lg)
 
 	// Components, read back from CP4 rather than trusted from the root task.
 	comps, err := w.cp4.Components(ctx, t.AppID)
@@ -708,6 +742,68 @@ func (w *Worker) verifyVisual(ctx context.Context, job *store.Job, res *verify.R
 	return vis
 }
 
+// billingEnd is the moment CP4 gets as the end of the paid period for a
+// legacy expiration date: noon UTC, so the date is the same in Belgium.
+func billingEnd(date time.Time) time.Time {
+	return time.Date(date.Year(), date.Month(), date.Day(), 12, 0, 0, 0, time.UTC)
+}
+
+// setBillingEnd makes the project's package in CP4 paid until the date the
+// account was paid until on the legacy platform. CP4 starts a new project
+// with a period that ends the day it is created, and would renew and
+// invoice it at once. Only the package line is changed (the components
+// cost nothing). A problem is a warning and a follow-up, not a failed job.
+// Safe to run again: a line that already ends on that day is left alone.
+func (w *Worker) setBillingEnd(ctx context.Context, job *store.Job, lg *jobLog) {
+	t := &job.Target
+	todo := func(format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		lg.Warn("billing: %s", msg)
+		t.Report.AddFollowUp("Billing end date of the CP4 project not set (" + msg + "): set it in CP4 before it is invoiced.")
+	}
+	date, ok, err := w.st.LegacyExpiration(job.HostingID)
+	if err != nil {
+		todo("expiration date not read: %v", err)
+		return
+	}
+	if !ok {
+		todo("the account has no expiration date on the legacy platform")
+		return
+	}
+	end := billingEnd(date)
+	if end.Before(time.Now()) {
+		todo("the expiration date on the legacy platform, %s, is in the past", date.Format("2006-01-02"))
+		return
+	}
+	details, err := w.cp4.BillableDetails(ctx, t.AppID)
+	if err != nil {
+		todo("billable item not read: %v", err)
+		return
+	}
+	found := false
+	for _, d := range details {
+		if !strings.HasPrefix(d.Product.ID, "custompackage_") {
+			continue
+		}
+		found = true
+		if time.Unix(d.DtExpires, 0).UTC().Format("2006-01-02") == end.Format("2006-01-02") {
+			continue
+		}
+		period := d.ProductPrice.Period
+		if period <= 0 {
+			period = 12
+		}
+		if err := w.cp4.SetBillableDetailExpiry(ctx, t.AppID, d.ID, period, end.Unix()); err != nil {
+			todo("%s: %v", d.Description, err)
+			continue
+		}
+		lg.Info("billing: %s is paid until %s, the expiration date on the legacy platform (was %s)", d.Description, end.Format("2006-01-02"), time.Unix(d.DtExpires, 0).UTC().Format("2006-01-02"))
+	}
+	if !found {
+		todo("the project has no package line in its billable item")
+	}
+}
+
 // ---- DNS -------------------------------------------------------------------
 
 func (w *Worker) checkNS(ctx context.Context, job *store.Job, lg *jobLog) (*dnscheck.Result, error) {
@@ -773,6 +869,9 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 		return err
 	}
 	t := &job.Target
+	// The nameservers each switched domain is delegated to: those are asked
+	// whether the new records are out.
+	nsOf := map[string][]string{job.Domain: job.Nameservers}
 	for _, s := range t.Report.Sites {
 		if s.ComponentID == 0 {
 			continue
@@ -792,6 +891,7 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s is not with Xenius (%s): point %s at %s", d, strings.Join(ns.Nameservers, ", "), strings.Join(w.hostnames(job, []string{d}), " and "), job.TargetServerIP))
 				continue
 			}
+			nsOf[d] = ns.Nameservers
 			if err := w.cutoverDomain(ctx, job, d, w.wantsWWW(job, d), lg); err != nil {
 				lg.Warn("%s: %v", d, err)
 				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s not switched: %v", d, err))
@@ -799,7 +899,278 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 		}
 	}
 	_ = w.st.Save(job)
+	w.enableHTTPS(ctx, job, func(host string) []string { return w.serversOf(host, nsOf) }, dnsSettleWait, lg)
+	_ = w.st.Save(job)
 	return nil
+}
+
+// dnsSettleWait is how long a cutover waits for the Xenius nameservers to
+// serve the records it just set in CP4. They follow within a minute or
+// two; asked a second after the change they still give the old address.
+var dnsSettleWait = 5 * time.Minute
+
+// serversOf are the nameservers of host's domain as "host:53", from nsOf
+// (domain → its nameservers). They are asked after a cutover rather than
+// the public resolvers, which may still hold the record from before the
+// switch. Not every Xenius nameserver will do: the legacy ones (hostedby)
+// keep answering with the cPanel server for a zone that now lives in CP4.
+func (w *Worker) serversOf(host string, nsOf map[string][]string) []string {
+	ns := nsOf[host]
+	if len(ns) == 0 {
+		ns = nsOf[strings.TrimPrefix(host, "www.")]
+	}
+	if len(ns) == 0 {
+		return w.xeniusServers()
+	}
+	var out []string
+	for _, n := range ns {
+		out = append(out, net.JoinHostPort(strings.TrimSuffix(n, "."), "53"))
+	}
+	return out
+}
+
+// xeniusServers are all Xenius nameservers as "host:53": the fallback for
+// a name whose own nameservers are not known.
+func (w *Worker) xeniusServers() []string {
+	var out []string
+	for _, ns := range w.cfg.Migration.XeniusNameservers {
+		out = append(out, net.JoinHostPort(ns, "53"))
+	}
+	return out
+}
+
+// enableHTTPS gives the names whose DNS now points at CP4 a Let's Encrypt
+// certificate. Without it the new server answers https with its own
+// wildcard and every visitor gets a certificate warning. It can only run
+// after the DNS switch (Let's Encrypt validates over http), so it follows
+// it at once. A problem is a warning and a follow-up, not a failed job:
+// DNS has moved either way. Safe to run again: names already on https are
+// skipped and an existing certificate is used.
+//
+// serversFor gives the DNS servers ("host:port") asked whether a name
+// already resolves to the CP4 server. With wait, a name that does not yet is asked
+// again until it does on every server that answers, for at most wait (all
+// names together); one that still does not is then a follow-up. Without
+// wait the name is asked once and skipped: the DNS watch comes back to it.
+func (w *Worker) enableHTTPS(ctx context.Context, job *store.Job, serversFor func(host string) []string, wait time.Duration, lg *jobLog) {
+	t := &job.Target
+	switched := map[string]bool{}
+	for _, d := range t.Report.DNSSwitched {
+		switched[d], switched["www."+d] = true, true
+	}
+	components := []int{}
+	for _, s := range t.Report.Sites {
+		if s.ComponentID != 0 && !slices.Contains(components, s.ComponentID) {
+			components = append(components, s.ComponentID)
+		}
+	}
+	if len(components) == 0 && t.PHPComponentID != 0 {
+		components = []int{t.PHPComponentID}
+	}
+	ips := w.targetIPs(ctx, job)
+	deadline := time.Now().Add(wait)
+	waited := false
+	// ready reports whether h resolves to the CP4 server and nothing else.
+	ready := func(h string) bool {
+		servers := serversFor(h)
+		if wait <= 0 {
+			return pointsAt(ctx, h, servers, ips)
+		}
+		for {
+			if onlyTarget(resolveAll(ctx, h, servers), ips) {
+				return true
+			}
+			if ctx.Err() != nil || !time.Now().Before(deadline) {
+				return false
+			}
+			if !waited {
+				waited = true
+				lg.Info("waiting for the nameservers to serve the new records (up to %s)", wait)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+			}
+		}
+	}
+	problem := func(hosts []string, format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		lg.Warn("HTTPS for %s: %s", strings.Join(hosts, ", "), msg)
+		t.Report.AddFollowUp(fmt.Sprintf("No certificate for %s (%s): visitors get a certificate warning. Request one in CP4 (SSL/TLS) and assign it to the URL.", strings.Join(hosts, ", "), msg))
+	}
+	for _, comp := range components {
+		urls, err := w.cp4.ComponentURLs(ctx, t.AppID, comp)
+		if err != nil {
+			problem([]string{job.Domain}, "read the URLs of component %d: %v", comp, err)
+			continue
+		}
+		var todo []cp4.ComponentURL
+		var hosts []string
+		for _, u := range urls {
+			h := strings.ToLower(u.Content)
+			if u.HTTPS || !switched[h] {
+				continue
+			}
+			if !ready(h) {
+				if wait > 0 {
+					problem([]string{h}, "the nameservers do not answer %s for it after %s", job.TargetServerIP, wait)
+				} else {
+					lg.Info("%s does not resolve to %s only: no certificate for it", h, job.TargetServerIP)
+				}
+				continue
+			}
+			todo, hosts = append(todo, u), append(hosts, h)
+		}
+		if len(hosts) == 0 {
+			continue
+		}
+		certID := 0
+		if certs, err := w.cp4.SSLCertificates(ctx, t.AppID); err == nil {
+			for _, c := range certs {
+				if c.Name == hosts[0] && !c.Failed() {
+					certID = c.ID
+				}
+			}
+		}
+		if certID == 0 {
+			if certID, err = w.cp4.RequestLetsEncrypt(ctx, t.AppID, hosts); err != nil {
+				problem(hosts, "request: %v", err)
+				continue
+			}
+			lg.Info("Let's Encrypt certificate requested for %s", strings.Join(hosts, ", "))
+		}
+		issued := false
+		deadline := time.Now().Add(5 * time.Minute)
+		for !issued {
+			c, err := w.cp4.SSLCertificate(ctx, t.AppID, certID)
+			if err == nil && c.SSLStatus == "ok" {
+				issued = true
+				break
+			}
+			if (err == nil && c.Failed()) || time.Now().After(deadline) || ctx.Err() != nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+			}
+		}
+		if !issued {
+			problem(hosts, "certificate %d was not issued within 5 minutes", certID)
+			continue
+		}
+		for _, u := range todo {
+			if err := w.cp4.LinkURLCertificate(ctx, t.AppID, comp, u, certID); err != nil {
+				problem([]string{u.Content}, "assign certificate %d: %v", certID, err)
+				continue
+			}
+			lg.Info("HTTPS on for %s (certificate %d)", u.Content, certID)
+		}
+	}
+}
+
+// resolve asks the DNS servers ("host:port") for host's addresses, all at
+// once (a nameserver that does not serve the zone may simply not answer),
+// and returns the first answer that has any.
+func resolve(ctx context.Context, host string, servers []string) []string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	found := make(chan []string, len(servers))
+	for _, srv := range servers {
+		go func() {
+			r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, srv)
+			}}
+			addrs, _ := r.LookupHost(ctx, host)
+			found <- addrs
+		}()
+	}
+	for range servers {
+		if addrs := <-found; len(addrs) > 0 {
+			return addrs
+		}
+	}
+	return nil
+}
+
+// resolveAll asks every DNS server ("host:port") for host's addresses and
+// returns the answers of those that have any. After a change in CP4 the
+// nameservers do not all follow at the same moment, and Let's Encrypt may
+// ask any of them.
+func resolveAll(ctx context.Context, host string, servers []string) [][]string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	found := make(chan []string, len(servers))
+	for _, srv := range servers {
+		go func() {
+			r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, srv)
+			}}
+			addrs, _ := r.LookupHost(ctx, host)
+			found <- addrs
+		}()
+	}
+	var out [][]string
+	for range servers {
+		if addrs := <-found; len(addrs) > 0 {
+			out = append(out, addrs)
+		}
+	}
+	return out
+}
+
+// onlyTarget reports whether every answer holds nothing but ips, and there
+// is at least one answer.
+func onlyTarget(answers [][]string, ips []string) bool {
+	var want []netip.Addr
+	for _, ip := range ips {
+		if a, err := netip.ParseAddr(ip); err == nil {
+			want = append(want, a.Unmap())
+		}
+	}
+	for _, addrs := range answers {
+		for _, s := range addrs {
+			a, err := netip.ParseAddr(s)
+			if err != nil || !slices.Contains(want, a.Unmap()) {
+				return false
+			}
+		}
+	}
+	return len(answers) > 0
+}
+
+// pointsAt reports whether host resolves to one of ips and to nothing
+// else. An address left on another server (often a forgotten AAAA) keeps
+// part of the visitors there, and Let's Encrypt, which prefers IPv6, would
+// validate against the wrong machine.
+func pointsAt(ctx context.Context, host string, servers []string, ips []string) bool {
+	// Compared as addresses: CP4 writes IPv6 in full, DNS answers it short.
+	var want []netip.Addr
+	for _, ip := range ips {
+		if a, err := netip.ParseAddr(ip); err == nil {
+			want = append(want, a.Unmap())
+		}
+	}
+	addrs := resolve(ctx, host, servers)
+	for _, s := range addrs {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !slices.Contains(want, a.Unmap()) {
+			return false
+		}
+	}
+	return len(addrs) > 0
+}
+
+// targetIPs are the addresses of the job's CP4 server: IPv4, and IPv6 when
+// it has one.
+func (w *Worker) targetIPs(ctx context.Context, job *store.Job) []string {
+	ips := []string{job.TargetServerIP}
+	if job.Target.SystemID != 0 {
+		if _, v6, err := w.cp4.SystemIPs(ctx, job.Target.SystemID); err == nil && v6 != "" {
+			ips = append(ips, v6)
+		}
+	}
+	return ips
 }
 
 // cutoverDomain points domain (and www.domain) at the target server in its
@@ -939,8 +1310,8 @@ func (w *Worker) setRecords(ctx context.Context, zoneID int, records []cp4.Recor
 		return nil
 	}
 	first := existing[0]
-	if first.Content != content || (ttl > 0 && first.TTL != ttl) {
-		first.Content, first.TTL = content, ttl
+	if first.Content != content {
+		first.Content = content
 		if err := w.cp4.UpdateRecord(ctx, zoneID, first); err != nil {
 			return fmt.Errorf("update %s %s: %w", typ, orAt(name), err)
 		}
@@ -1015,6 +1386,9 @@ func (w *Worker) audit(ctx context.Context, job *store.Job) {
 		problems = append(problems, "package: "+err.Error())
 	} else {
 		lg.Info("would build project %q from package %d in organisation %d", job.Domain, pkg, *job.CP4OrganisationID)
+		if err := w.ensureOrgRole(ctx, *job.CP4OrganisationID, false, lg); err != nil {
+			problems = append(problems, err.Error())
+		}
 	}
 
 	if len(w.cfg.Migration.CPanelServers) > 0 {
@@ -1250,5 +1624,9 @@ func (w *Worker) UpdateDNSNow(ctx context.Context, job *store.Job) error {
 	job.CompletedAt = &now
 	job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
 	lg.Info("DNS updated in CP4; migration complete")
-	return w.st.Save(job)
+	if err := w.st.Save(job); err != nil {
+		return err
+	}
+	w.NotifyMigrated(job.ID)
+	return nil
 }
