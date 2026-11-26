@@ -426,7 +426,7 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 			} else {
 				pass := password()
 				name := strings.ReplaceAll(strings.TrimPrefix(srcDB, job.CPanelUser+"_"), "_", "-")
-				id, err := w.createMySQL(ctx, t.AppID, name, pass)
+				id, err := w.createMySQL(ctx, t.AppID, t.MySQLComponentID, name, pass)
 				if err != nil {
 					return fmt.Errorf("database for %s: %w", srcDB, err)
 				}
@@ -489,10 +489,45 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 	return nil
 }
 
-func (w *Worker) createMySQL(ctx context.Context, appID int, name, pass string) (int, error) {
+// createMySQL adds a database component. CP4 wants the MySQL version named:
+// that of the package database (packageDB, 0 when there is none), so every
+// database of the account lands on the same server, else the version the
+// app's system group runs.
+func (w *Worker) createMySQL(ctx context.Context, appID, packageDB int, name, pass string) (int, error) {
+	version := ""
+	if packageDB != 0 {
+		if comp, err := w.cp4.Component(ctx, appID, packageDB); err == nil {
+			version = comp.Param("version")
+		}
+	}
+	if version == "" {
+		version = w.groupMySQLVersion(ctx, appID)
+	}
+	if version == "" {
+		return 0, fmt.Errorf("no MySQL version found for app %d (package database or system group)", appID)
+	}
 	return w.cp4.CreateComponent(ctx, appID, map[string]any{
-		"name": name, "appcomponenttype": "mysql", "limitGroup": "database", "pass": pass,
+		"name": name, "appcomponenttype": "mysql", "limitGroup": "database", "pass": pass, "version": version,
 	})
+}
+
+// groupMySQLVersion is the MySQL version a machine in the app's system
+// group runs, "" when none is found.
+func (w *Worker) groupMySQLVersion(ctx context.Context, appID int) string {
+	group, err := w.cp4.AppSystemgroup(ctx, appID)
+	if err != nil || group == 0 {
+		return ""
+	}
+	systems, err := w.cp4.SystemgroupSystems(ctx, group)
+	if err != nil {
+		return ""
+	}
+	for _, s := range systems {
+		if cbs, err := w.cp4.SystemCookbooks(ctx, s.ID); err == nil && cbs["mysql"] != "" {
+			return cbs["mysql"]
+		}
+	}
+	return ""
 }
 
 // ---- DATA ------------------------------------------------------------------
@@ -665,7 +700,12 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	}
 	lg.Info("source HTTP %d, target HTTP %d; %s", res.SourceStatus, res.TargetStatus, res.Summary())
 
-	vis := w.verifyVisual(ctx, job, res, lg)
+	var vis *verify.VisualResult
+	if res.EmptySite {
+		job.VerificationNotes = "no website on the old server (empty directory listing); CP4 answers 403"
+	} else {
+		vis = w.verifyVisual(ctx, job, res, lg)
+	}
 	extra := w.verifyOtherSites(ctx, job, lg)
 	if (vis != nil && !vis.Passed) || len(extra) > 0 {
 		notes := res.Notes

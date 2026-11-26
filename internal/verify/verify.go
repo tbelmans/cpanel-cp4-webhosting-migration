@@ -39,6 +39,9 @@ type Result struct {
 	Pages         []PageResult
 	AssetsChecked int
 	BrokenAssets  []string // "url: target HTTP 404 (source 200)"
+	// EmptySite: the old server lists an empty document root and CP4, which
+	// lists no directories, answers 403. There is no site to compare.
+	EmptySite bool
 }
 
 // PageResult is one compared page.
@@ -82,6 +85,12 @@ func Compare(ctx context.Context, o Options) (*Result, error) {
 		return r, fmt.Errorf("target: %w", err)
 	}
 	r.SourceStatus, r.TargetStatus = home.status, thome.status
+
+	if home.status == http.StatusOK && thome.status == http.StatusForbidden && EmptyListing(home.body) {
+		r.EmptySite, r.Passed, r.Score = true, true, 1
+		r.Pages = []PageResult{{Path: "/", SourceStatus: home.status, TargetStatus: thome.status, Score: 1, Passed: true}}
+		return r, nil
+	}
 
 	// Pages: the homepage, then internal links from the source homepage.
 	paths := []string{"/"}
@@ -150,8 +159,43 @@ func Compare(ctx context.Context, o Options) (*Result, error) {
 	return r, nil
 }
 
+// EmptyListing reports whether body is a web server's directory listing of
+// a document root that holds nothing but cgi-bin (what cPanel creates): an
+// account without a website.
+func EmptyListing(body string) bool {
+	doc, err := html.Parse(strings.NewReader(body))
+	if err != nil {
+		return false
+	}
+	title, empty := "", true
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "title" && n.FirstChild != nil {
+			title = strings.TrimSpace(n.FirstChild.Data)
+		}
+		if n.Type == html.ElementNode && n.Data == "a" {
+			// Column sort links ("?C=N;O=D") and the parent directory aside,
+			// every link is an entry.
+			switch h := attr(n, "href"); {
+			case h == "", h == "/", h == "../", strings.HasPrefix(h, "?"):
+			case strings.TrimPrefix(h, "/") == "cgi-bin/":
+			default:
+				empty = false
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return title == "Index of /" && empty
+}
+
 // Summary is one line on what was compared, for the job log.
 func (r *Result) Summary() string {
+	if r.EmptySite {
+		return "no website: the old server lists an empty document root, CP4 answers 403 (it lists no directories); taken as a match"
+	}
 	compared, passed, skipped := 0, 0, 0
 	for _, p := range r.Pages {
 		if p.Skipped {
