@@ -38,6 +38,7 @@ internal/cp4         CP4 API client
 internal/source      cPanel account inspection over SSH (whmapi1, uapi), inventory, mysqldump command
 internal/remote      ssh, rsync and ssh→ssh pipes through the system binaries
 internal/rewrite     wp-config.php, .env, configuration.php, .htaccess / .user.ini fixes
+internal/aifix       AI repair after a failed verification: Claude API loop, its tools and limits, secret masking; the SSH side is worker/repair.go
 internal/verify      HTML comparison with the domain pinned to the CP4 IP, asset check, screenshot comparison
 internal/dnscheck    NS lookup and Xenius / external classification
 internal/mail        customer DNS mail (nl, fr, en)
@@ -45,15 +46,16 @@ internal/api         JSON API (routes at the top of api.go) and the embedded das
 web/                 React 18 + TypeScript + Vite + TanStack Query; types in src/types.ts mirror the API's JSON
 ```
 
-A job walks `PROVISION → DATA → VERIFY → DNS`. `Worker.Process` records `next_step` after every step, so a failure, a stopped worker or an operator's retry continues from that step.
+A job walks `PROVISION → DATA → VERIFY → DNS`. A failed VERIFY can be followed by `REPAIR` (the AI repair), after which VERIFY runs again. `Worker.Process` records `next_step` after every step, so a failure, a stopped worker or an operator's retry continues from that step.
 
 ## Rules for changes
 
 - **Every step must be safe to run again.** Look up before creating (project by name, URLs and databases only when missing), keep rsync incremental. A change that creates something twice on a retry is a bug.
+- **The AI repair's limits live in code.** What the model may read and change is enforced in `internal/aifix/tools.go` and `internal/worker/repair.go` (paths, file count, masking), not in its prompt. A new tool needs the same: confinement to the account's home, masking of what it returns, and a test. Never give it a shell.
 - **Dry run must stay read-only.** New writes to CP4, the target server or DNS go behind the dry-run check; the audit path (`Worker.audit`) may only read.
 - **Step failures carry a code.** Return `fail(store.Code…, …)` from a step; codes and statuses are constants in `internal/store/store.go`. A new status or code also needs `web/src/types.ts` and the status badge.
 - **Schema changes go in `internal/store/store.go`.** Tables are created on `store.Open`; new columns are added to the list of `ALTER TABLE` entries there, which runs on every start against a shared database (`xenius`). There are no migration files.
 - **Remote commands** go through `internal/remote` and every interpolated value through `remote.Quote`. Source hosts may run with `sudo`, so do not build ssh or rsync command lines elsewhere.
 - **API:** every POST must be `application/json` (the CSRF defence); keep that check for new endpoints. A new endpoint needs its client call in `web/src/api.ts`.
-- Dependencies are deliberately few (MySQL driver, `x/net`). Prefer the standard library to a new module.
+- Dependencies are deliberately few (MySQL driver, `x/net`, and the Anthropic SDK for `internal/aifix`). Prefer the standard library to a new module.
 - Operator-facing text (job log lines, notes, dashboard) is plain English; customer mail is in Dutch, French and English, and all three need updating together.

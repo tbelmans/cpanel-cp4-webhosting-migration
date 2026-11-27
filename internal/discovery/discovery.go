@@ -99,7 +99,7 @@ func Run(ctx context.Context, db *sql.DB, cfg *config.Config, st *store.Store) (
 			SourceServer:      get("source_server"),
 			CP4OrganisationID: atoi("cp4_organisation_id"),
 			ClientName:        get("client_name"),
-			ClientEmail:       get("client_email"),
+			ClientEmail:       cfg.ClientEmail(atoi("client_id"), get("client_email")),
 			ClientLanguage:    optional("client_language"),
 		})
 	}

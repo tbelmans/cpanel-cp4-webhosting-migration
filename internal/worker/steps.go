@@ -703,6 +703,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		lg.Error("verification could not fetch the site: %v", err)
 		if strings.HasPrefix(err.Error(), "target") {
 			w.addDiagnosis(ctx, job, start, []string{err.Error()}, lg)
+			return w.afterFailedVerify(job)
 		}
 		return errStop
 	}
@@ -764,7 +765,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		job.ErrorMessage = job.VerificationNotes
 		lg.Warn("verification failed, DNS left alone: %s", job.VerificationNotes)
 		w.addDiagnosis(ctx, job, start, strings.Split(job.VerificationNotes, "; "), lg)
-		return errStop
+		return w.afterFailedVerify(job)
 	}
 	// Verified: the staging copy is no longer needed.
 	_ = os.RemoveAll(filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)))

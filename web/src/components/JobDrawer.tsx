@@ -58,7 +58,11 @@ export function JobDrawer({ id, config, onClose }: { id: number; config: Config 
 }
 
 function Detail({ job, config }: { job: Job; config: Config | undefined }) {
-  const { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
+  const { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns, aiRepair, aiUndo } =
+    useJobActions();
+  const ai = job.report?.ai;
+  const aiChanges = ai && !ai.undone ? (ai.changes ?? []) : [];
+  const live = job.status === "DNS_UPDATED";
   const [mailing, setMailing] = useState(false);
   const [mailingDone, setMailingDone] = useState(false);
   const score = fmtScore(job.diffScore);
@@ -144,6 +148,44 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
           </div>
         ))}
       </dl>
+      {ai && ai.runs > 0 && (
+        <section className="ai-box">
+          <h3>AI repair</h3>
+          {ai.cause && <p>{ai.cause}</p>}
+          {!ai.cause && ai.summary && <p>{ai.summary}</p>}
+          {ai.category === "platform" && <p className="warn-text">CP4 cannot run this site as it is: its files are not the problem.</p>}
+          {ai.category === "source" && <p className="warn-text">The site is broken on the cPanel server as well.</p>}
+          {ai.undone && <p className="warn-text">An operator undid its changes: the copy on CP4 is as the migration left it.</p>}
+          {aiChanges.length > 0 && (
+            <>
+              <div className="strong">Changed on CP4</div>
+              <ul>
+                {aiChanges.map((c) => (
+                  <li key={c.path}>
+                    <span className="mono">{c.path}</span> ({c.created ? "new file" : `${c.lines} line(s), original kept as .pre-ai`}): {c.reason}
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {(ai.needsHuman?.length ?? 0) > 0 && (
+            <>
+              <div className="strong">For a person</div>
+              <ul>
+                {ai.needsHuman!.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          {ai.cause && ai.summary && ai.summary !== ai.cause && <p className="muted">{ai.summary}</p>}
+          <div className="ai-meta">
+            {ai.runs} run(s){ai.ranAt ? `, last ${fmtDate(ai.ranAt)}` : ""}
+            {ai.model ? `, ${ai.model}` : ""}, {ai.inputTokens.toLocaleString()} input and {ai.outputTokens.toLocaleString()} output tokens
+            {ai.stopped ? `; the last run ended early (${ai.stopped})` : ""}
+          </div>
+        </section>
+      )}
       {mailing && <DnsEmailDialog job={job} onClose={() => setMailing(false)} />}
       {mailingDone && <DnsEmailDialog kind="migrated" job={job} onClose={() => setMailingDone(false)} />}
       <div className="drawer-actions">
@@ -160,6 +202,35 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
         {(job.status === "FAILED" || job.status === "VERIFICATION_FAILED") && job.failedStep && job.failedStep !== "DISCOVER" && (
           <button onClick={() => retry.mutate({ id: job.id, step: job.failedStep as "PROVISION" })} disabled={retry.isPending}>
             Retry {job.failedStep}
+          </button>
+        )}
+        {job.status === "VERIFICATION_FAILED" && (
+          <button
+            onClick={() => aiRepair.mutate(job.id)}
+            disabled={aiRepair.isPending || !config?.aiReady || !!config?.dryRun}
+            title={
+              !config?.aiReady
+                ? "The AI repair is not configured: set migration.ai.api_key in the config file"
+                : config?.dryRun
+                  ? "Dry run is on: the AI repair changes files on CP4"
+                  : "The AI reads the failing copy on CP4, repairs what the move broke, and verification runs again"
+            }
+          >
+            Repair with AI
+          </button>
+        )}
+        {aiChanges.length > 0 && !BUSY.includes(job.status) && (
+          <button
+            className="warn"
+            disabled={aiUndo.isPending || !!config?.dryRun}
+            onClick={() =>
+              confirm(
+                `Put the ${aiChanges.length} file(s) the AI repair changed for ${job.domain} back as they were?` +
+                  (live ? "\n\nThis site is LIVE on CP4: visitors get the unrepaired copy again right away." : ""),
+              ) && aiUndo.mutate(job.id)
+            }
+          >
+            Undo AI changes
           </button>
         )}
         {job.status === "VERIFICATION_FAILED" && (

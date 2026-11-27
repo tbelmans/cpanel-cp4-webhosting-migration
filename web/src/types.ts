@@ -4,6 +4,7 @@ export type Status =
   | "PROVISIONING"
   | "MIGRATING_DATA"
   | "VERIFYING"
+  | "REPAIRING"
   | "VERIFIED"
   | "VERIFICATION_FAILED"
   | "DNS_UPDATED"
@@ -18,6 +19,7 @@ export const ALL_STATUSES: Status[] = [
   "PROVISIONING",
   "MIGRATING_DATA",
   "VERIFYING",
+  "REPAIRING",
   "VERIFIED",
   "VERIFICATION_FAILED",
   "DNS_UPDATED",
@@ -27,7 +29,7 @@ export const ALL_STATUSES: Status[] = [
   "CLOSED_FAILED",
 ];
 
-export type Step = "" | "DISCOVER" | "PROVISION" | "DATA" | "VERIFY" | "DNS";
+export type Step = "" | "DISCOVER" | "PROVISION" | "DATA" | "VERIFY" | "DNS" | "REPAIR";
 export type RetryStep = "PROVISION" | "DATA" | "VERIFY" | "DNS";
 export const RETRY_STEPS: RetryStep[] = ["PROVISION", "DATA", "VERIFY", "DNS"];
 
@@ -44,6 +46,11 @@ export interface Config {
   autoDns: boolean;
   /** The "migration finished" mail goes out by itself at DNS_UPDATED. */
   autoMigratedMail: boolean;
+  /** migration.ai.api_key is set: the AI repair can run. */
+  aiReady: boolean;
+  /** A failed verification is followed by the AI repair on its own. */
+  autoRepair: boolean;
+  aiModel: string;
   xeniusNameservers: string[];
   cp4PanelUrl: string;
   concurrency: number;
@@ -219,4 +226,25 @@ export interface AccountReport {
   homeSizeMb: number;
   followUps: string[] | null;
   dnsSwitched: string[] | null;
+  /** What the AI repair found and changed; absent when it never ran. */
+  ai?: AiRepair;
+}
+
+/** Outcome of the AI repair after a failed verification. */
+export interface AiRepair {
+  runs: number;
+  ranAt: string | null;
+  cause: string;
+  category: "migration" | "platform" | "source" | "unknown" | "";
+  summary: string;
+  needsHuman: string[] | null;
+  /** Files it changed on CP4; each original is next to it as <path>.pre-ai. */
+  changes: { path: string; created?: boolean; lines: number; reason: string }[] | null;
+  /** Why the last run ended early: limit, refusal, length, context, error. */
+  stopped?: string;
+  model?: string;
+  inputTokens: number;
+  outputTokens: number;
+  /** An operator put the originals back. */
+  undone?: boolean;
 }

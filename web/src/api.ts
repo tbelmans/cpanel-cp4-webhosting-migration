@@ -86,6 +86,11 @@ export const api = {
   sendMigratedEmail: (id: number, to: string, language: string) =>
     post<{ job: Job; sentTo: string; ticket: string; ticketCreated: boolean }>(`/jobs/${id}/migrated-email`, { to, language }),
   setAutoMigratedMail: (enabled: boolean) => post<{ autoMigratedMail: boolean }>("/settings/auto-migrated-mail", { enabled }),
+  setAutoRepair: (enabled: boolean) => post<{ autoRepair: boolean }>("/settings/auto-repair", { enabled }),
+  /** Sends a job that failed verification to the AI repair. */
+  aiRepair: (id: number) => post<{ job: Job }>(`/jobs/${id}/retry`, { step: "REPAIR" }),
+  /** Puts back the files the AI repair changed. */
+  aiUndo: (id: number) => post<{ restored: number; job: Job }>(`/jobs/${id}/ai-undo`),
   job: (id: number) => request<JobDetail>(`/jobs/${id}`),
   discover: () =>
     post<{ found: number; inserted: number; updated: number; removed: number; inactiveKept: number; restored: number; excluded: number }>("/discover"),

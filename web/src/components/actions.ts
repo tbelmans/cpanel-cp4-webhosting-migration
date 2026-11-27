@@ -3,7 +3,7 @@ import { api } from "../api";
 import type { Job, RetryStep, Status } from "../types";
 
 /** A worker may be acting on these: such a job cannot be removed. */
-export const BUSY: Status[] = ["QUEUED", "PROVISIONING", "MIGRATING_DATA", "VERIFYING"];
+export const BUSY: Status[] = ["QUEUED", "PROVISIONING", "MIGRATING_DATA", "VERIFYING", "REPAIRING"];
 import { useToast } from "./Toasts";
 
 /** What an operator may finish as failed: not busy, and not live on CP4. */
@@ -104,5 +104,16 @@ export function useJobActions() {
     }
   };
 
-  return { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns };
+  const aiRepair = useMutation({
+    mutationFn: (id: number) => api.aiRepair(id),
+    onSuccess: (r) => done(`${r.job.domain}: sent to the AI repair`)(),
+    onError: fail,
+  });
+  const aiUndo = useMutation({
+    mutationFn: (id: number) => api.aiUndo(id),
+    onSuccess: (r) => done(`${r.job.domain}: ${r.restored} file(s) put back as before the AI repair`)(),
+    onError: fail,
+  });
+
+  return { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns, aiRepair, aiUndo };
 }

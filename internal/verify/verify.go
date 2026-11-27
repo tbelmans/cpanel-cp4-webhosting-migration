@@ -276,6 +276,37 @@ func diffFor(pth string, sp, tp page, o Options) string {
 	return "=== " + pth + "\n" + d
 }
 
+// Page is one page as a server answered it.
+type Page struct {
+	Status int
+	URL    string // after redirects
+	Body   string
+}
+
+// FetchPage requests one path (with query) of domain, from pinIP when that
+// is set, the way Compare fetches its pages.
+func FetchPage(ctx context.Context, domain, pinIP, pathQuery string, timeout time.Duration) (Page, error) {
+	pg, err := newClient(domain, pinIP, timeout).get(ctx, pathQuery)
+	if err != nil {
+		return Page{}, err
+	}
+	return Page{Status: pg.status, URL: pg.url.String(), Body: pg.body}, nil
+}
+
+// ComparePage compares one path on the source and on the target with the
+// rules Compare applies to every page, and returns the diff of the two.
+func ComparePage(ctx context.Context, o Options, pathQuery string) (PageResult, string, error) {
+	sp, err := newClient(o.Domain, o.SourceIP, o.Timeout).get(ctx, pathQuery)
+	if err != nil {
+		return PageResult{}, "", fmt.Errorf("source: %w", err)
+	}
+	tp, err := newClient(o.Domain, o.TargetIP, o.Timeout).get(ctx, pathQuery)
+	if err != nil {
+		return PageResult{}, "", fmt.Errorf("target: %w", err)
+	}
+	return comparePage(pathQuery, sp, tp, o), diffFor(pathQuery, sp, tp, o), nil
+}
+
 // ---- HTTP ------------------------------------------------------------------
 
 type client struct {

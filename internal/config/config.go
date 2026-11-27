@@ -6,6 +6,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	netmail "net/mail"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/xenius/cpanel-migration/internal/aifix"
 	"github.com/xenius/cpanel-migration/internal/mail"
 	"github.com/xenius/cpanel-migration/internal/supportpal"
 )
@@ -158,6 +160,11 @@ type Migration struct {
 	// operator sends that mail from the dashboard. The dashboard's switch
 	// is stored and wins over this.
 	AutoMigratedMail bool `json:"auto_migrated_mail"`
+	// Recipients sends a client's customer mails (DNS instructions, the
+	// help desk ticket, "migration finished") to another address than the
+	// one on the legacy platform: legacy client id → address. Discovery
+	// applies it, so it takes effect at the next discovery run.
+	Recipients map[int]string `json:"recipients"`
 	// CustomerPanelURL is where customers manage their hosting, linked in
 	// the "migration finished" mail (default https://my.xenius.be; "-" for
 	// no link).
@@ -241,6 +248,11 @@ type Migration struct {
 	// customer's name with every DNS instructions mail. Off while empty.
 	Support supportpal.Config `json:"support"`
 
+	// AI is the repair that Claude attempts after a failed verification:
+	// it reads the failing copy on CP4 and repairs what the move broke
+	// (see internal/aifix). Off without an api_key.
+	AI aifix.Config `json:"ai"`
+
 	Discovery struct {
 		// Query lists the accounts to migrate. It must return the columns
 		// hosting_id, domain, client_id, cpanel_user, source_server,
@@ -309,6 +321,13 @@ func Load(path string) (*Config, error) {
 	}
 
 	m := &c.Migration
+	for id, addr := range m.Recipients {
+		a, err := netmail.ParseAddress(strings.TrimSpace(addr))
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("%s: migration.recipients: %q for client %d is not an e-mail address", path, addr, id)
+		}
+		m.Recipients[id] = a.Address
+	}
 	if m.Support.Tag == "" {
 		m.Support.Tag = "dns-update-cpanel-migration"
 	}
@@ -347,6 +366,7 @@ func Load(path string) (*Config, error) {
 	if m.DNSTTL <= 0 {
 		m.DNSTTL = 300
 	}
+	m.AI.Defaults()
 	if m.VerifyThreshold <= 0 {
 		m.VerifyThreshold = 0.95
 	}
@@ -474,4 +494,13 @@ func (c *Config) DSN() string {
 // NormalizeHost lower-cases a hostname and drops a trailing dot.
 func NormalizeHost(s string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+// ClientEmail is where a client's customer mails go: the address from
+// migration.recipients when the client has one, else the legacy platform's.
+func (c *Config) ClientEmail(clientID int, legacy string) string {
+	if to := c.Migration.Recipients[clientID]; to != "" {
+		return to
+	}
+	return legacy
 }

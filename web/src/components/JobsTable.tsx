@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import type { Job, Status } from "../types";
+import { FINISHED_STATUSES } from "../types";
 import { useToast } from "./Toasts";
 
 export interface Column {
@@ -62,8 +63,10 @@ export function JobsTable({
     onError: (e: Error) => toast("error", e.message),
   });
   const rows = q.data?.jobs ?? [];
-  const onPage = rows.filter((j) => j.selected).length;
-  const allOn = rows.length > 0 && onPage === rows.length;
+  // A finished account has nothing left to select it for.
+  const tickable = rows.filter((j) => !FINISHED_STATUSES.includes(j.status));
+  const onPage = tickable.filter((j) => j.selected).length;
+  const allOn = tickable.length > 0 && onPage === tickable.length;
   const headerBox = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (headerBox.current) headerBox.current.indeterminate = onPage > 0 && !allOn;
@@ -78,8 +81,9 @@ export function JobsTable({
             <input
               type="checkbox"
               aria-label={`Migrate ${j.domain}`}
+              title={FINISHED_STATUSES.includes(j.status) ? "Finished: nothing left to select it for" : undefined}
               checked={j.selected}
-              disabled={select.isPending}
+              disabled={select.isPending || FINISHED_STATUSES.includes(j.status)}
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => select.mutate({ ids: [j.id], selected: e.target.checked })}
             />
@@ -105,8 +109,8 @@ export function JobsTable({
                       aria-label="Select all on this page"
                       title="Select all on this page"
                       checked={allOn}
-                      disabled={rows.length === 0 || select.isPending}
-                      onChange={(e) => select.mutate({ ids: rows.map((j) => j.id), selected: e.target.checked })}
+                      disabled={tickable.length === 0 || select.isPending}
+                      onChange={(e) => select.mutate({ ids: tickable.map((j) => j.id), selected: e.target.checked })}
                     />
                   ) : (
                     c.header

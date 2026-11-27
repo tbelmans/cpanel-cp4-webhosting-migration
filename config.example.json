@@ -68,6 +68,18 @@
       "brand_id": 0,
       "tag": "dns-update-cpanel-migration"
     },
+    "recipients": {},
+    "ai": {
+      "api_key": "",
+      "auto": false,
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "max_runs_per_job": 2,
+      "max_runs_per_day": 100,
+      "max_iterations": 40,
+      "task_budget_tokens": 150000,
+      "platform_notes": []
+    },
     "discovery": { "query": "" }
   }
 }

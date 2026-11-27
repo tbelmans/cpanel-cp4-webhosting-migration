@@ -33,6 +33,10 @@ type Worker struct {
 	// autoMigratedMail starts as migration.auto_migrated_mail, or as last
 	// set from the dashboard, which wins.
 	autoMigratedMail atomic.Bool
+	// autoRepair starts as migration.ai.auto, or as last set from the
+	// dashboard, which wins.
+	autoRepair atomic.Bool
+	repairMu   sync.Mutex // the count of today's repair runs
 
 	mu      sync.Mutex
 	running map[int]context.CancelFunc
@@ -53,6 +57,10 @@ func New(cfg *config.Config, st *store.Store, c *cp4.Client) *Worker {
 	w.autoMigratedMail.Store(cfg.Migration.AutoMigratedMail)
 	if v, ok, err := st.Setting(settingAutoMigratedMail); err == nil && ok {
 		w.autoMigratedMail.Store(v == "1")
+	}
+	w.autoRepair.Store(cfg.Migration.AI.Auto)
+	if v, ok, err := st.Setting(settingAutoRepair); err == nil && ok {
+		w.autoRepair.Store(v == "1")
 	}
 	if v, ok, err := st.Setting(settingAutoDNS); err != nil {
 		log.Printf("worker: read auto DNS setting: %v (using the config file's %v)", err, cfg.Migration.AutoDNS)
@@ -193,6 +201,10 @@ func codeOf(err error, fallback string) string {
 // operator, the customer moving DNS) in the status the step set.
 var errStop = errors.New("stop")
 
+// errRepair is what VERIFY returns instead of errStop when the AI repair is
+// to look at the failed copy first: the job goes on with the REPAIR step.
+var errRepair = errors.New("repair")
+
 // jobLog writes to the job's event log and the process log.
 type jobLog struct {
 	st   *store.Store
@@ -216,6 +228,7 @@ var stepStatus = map[string]string{
 	store.StepData:      store.MigratingData,
 	store.StepVerify:    store.Verifying,
 	store.StepDNS:       store.Verifying,
+	store.StepRepair:    store.Repairing,
 }
 
 var nextStep = map[string]string{
@@ -223,6 +236,7 @@ var nextStep = map[string]string{
 	store.StepData:      store.StepVerify,
 	store.StepVerify:    store.StepDNS,
 	store.StepDNS:       store.StepDone,
+	store.StepRepair:    store.StepVerify, // a repair is checked like any copy
 }
 
 // Process runs a claimed job from its next step until it finishes, fails or
@@ -257,10 +271,21 @@ func (w *Worker) Process(ctx context.Context, job *store.Job) {
 			err = w.verify(ctx, job, lg)
 		case store.StepDNS:
 			err = w.dns(ctx, job, lg)
+		case store.StepRepair:
+			err = w.repair(ctx, job, lg)
 		default:
 			err = fail(store.CodeInvalidInput, "unknown step %q", step)
 		}
 
+		if errors.Is(err, errRepair) {
+			lg.Info("verification failed: the AI repair looks at the copy before an operator has to")
+			job.NextStep = store.StepRepair
+			if serr := w.st.Save(job); serr != nil {
+				lg.Error("save: %v", serr)
+				return
+			}
+			continue
+		}
 		if errors.Is(err, errStop) {
 			lg.Info("waiting in %s", job.Status)
 			if serr := w.st.Save(job); serr != nil {
@@ -279,6 +304,7 @@ func (w *Worker) Process(ctx context.Context, job *store.Job) {
 			job.ErrorCode = codeOf(err, map[string]string{
 				store.StepProvision: store.CodeProvision, store.StepData: store.CodeData,
 				store.StepVerify: store.CodeVerifyHTTP, store.StepDNS: store.CodeDNS,
+				store.StepRepair: store.CodeVerifyDiff,
 			}[step])
 			job.ErrorMessage = err.Error()
 			lg.Error("%s", err)

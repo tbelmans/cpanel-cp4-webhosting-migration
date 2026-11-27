@@ -276,7 +276,7 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 	r.PHPSettings = nil
 	home := remote.Quote(t.TargetHome)
 	// Only files that mention something to change; logs and caches skipped.
-	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php `+
+	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php --include=settings.dat.php `+
 		`--exclude-dir=logs --exclude-dir=sessions --exclude-dir=varnish --exclude-dir=node_modules --exclude-dir=.git `+
 		`-e 'php_(admin_)?(value|flag)' -e 'x-httpd-' -e 'lsphp' -e %s . 2>/dev/null | head -2000 || true`, home, remote.Quote(t.SourceHome))
 	out, err := dst.Run(ctx, find)
@@ -430,11 +430,11 @@ func (w *Worker) siteConfigs(ctx context.Context, job *store.Job, dst remote.Hos
 	if len(dirs) == 0 {
 		dirs = []string{remote.Quote(t.TargetDocroot)}
 	}
-	// MODX keeps its config two folders inside the site, so that search
-	// goes two levels deeper.
+	// MODX and CMS Builder keep their config two folders inside the site,
+	// so that search goes two levels deeper.
 	skip := `-not -path '*/node_modules/*' -not -path '*/vendor/*' -not -path '*/wp-content/*' 2>/dev/null`
 	out, err := dst.Run(ctx, "{ find "+strings.Join(dirs, " ")+` -maxdepth 3 -type f \( -name wp-config.php -o -name configuration.php -o -name .env \) `+skip+
-		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' \) `+skip+
+		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' -o -path '*/data/settings.dat.php' \) `+skip+
 		"; } | sort -u || true")
 	if err != nil {
 		return nil, err

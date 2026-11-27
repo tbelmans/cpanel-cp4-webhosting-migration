@@ -28,6 +28,7 @@ var Files = []File{
 	{Path: "configuration.php", Apply: Joomla},
 	{Path: "manager/includes/config.inc.php", Apply: MODX}, // MODX Evolution
 	{Path: "core/config/config.inc.php", Apply: MODX},      // MODX Revolution
+	{Path: "data/settings.dat.php", Apply: CMSBuilder},     // CMS Builder, inside its admin folder
 }
 
 // FileFor returns the known configuration file that the path p is (p is the
@@ -209,6 +210,39 @@ func MODX(content string, c Creds) (string, int) {
 	return content, n
 }
 
+// The 'mysql' => array( … ), block of a CMS Builder settings file.
+var reCMSBuilderMySQL = regexp.MustCompile(`(?s)('mysql'\s*=>\s*array\s*\()(.*?)(\n\s*\),)`)
+
+func cmsBuilderKey(key string) *regexp.Regexp {
+	return regexp.MustCompile(`('` + key + `'\s*=>\s*)(` + phpLiteral + `)`)
+}
+
+// CMSBuilder rewrites the database settings of a CMS Builder
+// (interactivetools.com) site: hostname, database, username and password in
+// the 'mysql' block of <admin folder>/data/settings.dat.php. Keys of the
+// same name elsewhere in the file are left alone. Only done when the file
+// is such a PHP data file.
+func CMSBuilder(content string, c Creds) (string, int) {
+	if !strings.Contains(content, "This is a PHP data file") {
+		return content, 0
+	}
+	loc := reCMSBuilderMySQL.FindStringSubmatchIndex(content)
+	if loc == nil {
+		return content, 0
+	}
+	block, n := content[loc[4]:loc[5]], 0
+	for _, k := range []struct{ key, val string }{
+		{"hostname", c.Host}, {"database", c.Name}, {"username", c.User}, {"password", c.Pass},
+	} {
+		re := cmsBuilderKey(k.key)
+		block = re.ReplaceAllStringFunc(block, func(m string) string {
+			n++
+			return re.FindStringSubmatch(m)[1] + phpString(k.val)
+		})
+	}
+	return content[:loc[4]] + block + content[loc[5]:], n
+}
+
 // WPDBName reads DB_NAME from a wp-config.php, or "".
 func WPDBName(content string) string {
 	m := regexp.MustCompile(`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]`).FindStringSubmatch(content)
@@ -231,6 +265,12 @@ func ConfiguredDBName(path, content string) string {
 	case "configuration.php":
 		if m := regexp.MustCompile(`public\s+\$db\s*=\s*['"]([^'"]+)['"]`).FindStringSubmatch(content); m != nil {
 			return m[1]
+		}
+	case "data/settings.dat.php":
+		if b := reCMSBuilderMySQL.FindStringSubmatch(content); b != nil {
+			if m := regexp.MustCompile(`'database'\s*=>\s*['"]([^'"]+)['"]`).FindStringSubmatch(b[2]); m != nil {
+				return m[1]
+			}
 		}
 	case "manager/includes/config.inc.php", "core/config/config.inc.php":
 		if m := regexp.MustCompile("(?m)^\\s*\\$dbase\\s*=\\s*['\"]`?([^`'\"]+)`?['\"]").FindStringSubmatch(content); m != nil {

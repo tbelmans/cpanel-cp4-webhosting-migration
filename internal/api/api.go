@@ -69,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/auto-dns", s.setAutoDNS)
 	mux.HandleFunc("POST /api/settings/dry-run", s.setDryRun)
 	mux.HandleFunc("POST /api/settings/auto-migrated-mail", s.setAutoMigratedMail)
+	mux.HandleFunc("POST /api/settings/auto-repair", s.setAutoRepair)
+	mux.HandleFunc("POST /api/jobs/{id}/ai-undo", s.aiUndo)
 	mux.HandleFunc("POST /api/queue/resume", s.resume)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no such endpoint")
@@ -170,6 +172,9 @@ func (s *Server) config(w http.ResponseWriter, r *http.Request) {
 		"ticketReady":       s.cfg.Migration.Support.Ready(),
 		"autoDns":           s.wk.AutoDNS(),
 		"autoMigratedMail":  s.wk.AutoMigratedMail(),
+		"aiReady":           s.wk.AIReady(),
+		"autoRepair":        s.wk.AutoRepair(),
+		"aiModel":           s.cfg.Migration.AI.Model,
 		"xeniusNameservers": ns,
 		"cp4PanelUrl":       strings.TrimRight(s.cfg.Migration.CP4PanelURL, "/"),
 		"concurrency":       s.cfg.Migration.Concurrency,
@@ -297,6 +302,19 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 	step := strings.ToUpper(body.Step)
 	if step == "" {
 		step = resumeStep(job)
+	}
+	if step == store.StepRepair {
+		// "Repair with AI": only a copy that failed verification has
+		// something to repair.
+		switch {
+		case !s.wk.AIReady():
+			writeErr(w, http.StatusConflict, "the AI repair is not configured (migration.ai.api_key)")
+		case s.wk.DryRun():
+			writeErr(w, http.StatusConflict, "dry run is on: the AI repair changes files on CP4")
+		default:
+			s.transition(w, id, []string{store.VerificationFailed}, store.Queued, step, "AI repair requested")
+		}
+		return
 	}
 	if !slices.Contains(store.Steps, step) {
 		writeErr(w, http.StatusBadRequest, "step must be one of "+strings.Join(store.Steps, ", "))
@@ -692,6 +710,58 @@ func (s *Server) setAutoDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"autoDns": s.wk.AutoDNS()})
+}
+
+// setAutoRepair turns the AI repair after a failed verification on or off.
+func (s *Server) setAutoRepair(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decode(r, &body); err != nil || body.Enabled == nil {
+		writeErr(w, http.StatusBadRequest, `send {"enabled": true|false}`)
+		return
+	}
+	if *body.Enabled && !s.wk.AIReady() {
+		writeErr(w, http.StatusConflict, "the AI repair is not configured (migration.ai.api_key)")
+		return
+	}
+	if err := s.wk.SetAutoRepair(*body.Enabled); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"autoRepair": s.wk.AutoRepair()})
+}
+
+// aiUndo puts back the files the AI repair changed for a job.
+func (s *Server) aiUndo(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if err := decode(r, &struct{}{}); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if s.wk.DryRun() {
+		writeErr(w, http.StatusConflict, "dry run is on: nothing is changed on CP4")
+		return
+	}
+	n, err := s.wk.UndoRepair(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(w, err)
+			return
+		}
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	job, err := s.st.Get(id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"restored": n, "job": job})
 }
 
 func (s *Server) setAutoMigratedMail(w http.ResponseWriter, r *http.Request) {

@@ -134,3 +134,48 @@ func TestFileFor(t *testing.T) {
 		}
 	}
 }
+
+func TestCMSBuilder(t *testing.T) {
+	in := `<?php /* This is a PHP data file */ if (!@$LOADSTRUCT) { die("This is not a program file."); }
+return array (
+  'adminEmail' => 'info@example.be',
+  'installPath' => '/home/u/public_html/beheer',
+  'mail' => array(
+    'hostname' => 'smtp.example.be',
+    'password' => 'mailpw',
+  ),
+  'mysql' => array(
+    'hostname' => 'localhost',
+    'database' => 'u_cms',
+    'username' => 'u_adm',
+    'password' => 'old\'pw',
+    'tablePrefix' => 'cms_',
+  ),
+  'programVersion' => '2.63',
+);`
+	out, n := CMSBuilder(in, creds)
+	if n != 4 {
+		t.Fatalf("replaced %d, want 4:\n%s", n, out)
+	}
+	for _, want := range []string{
+		"    'hostname' => 'db1.internal',\n    'database' => 'c4db',\n    'username' => 'c4user',\n",
+		`    'password' => 'p\'a"s$s\\w',` + "\n    'tablePrefix' => 'cms_',",
+		"    'hostname' => 'smtp.example.be',\n    'password' => 'mailpw',", // the mail block is not the database
+		"'installPath' => '/home/u/public_html/beheer'",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if got := ConfiguredDBName("data/settings.dat.php", in); got != "u_cms" {
+		t.Errorf("database name = %q", got)
+	}
+	if f := FileFor("/var/web/vd1/public_html/beheer/data/settings.dat.php"); f == nil || f.Path != "data/settings.dat.php" {
+		t.Errorf("FileFor did not find the settings file: %+v", f)
+	}
+	// Another file of that name is left alone.
+	other := "<?php return array('mysql' => array(\n 'hostname' => 'x',\n ),\n);"
+	if out, n := CMSBuilder(other, creds); n != 0 || out != other {
+		t.Errorf("unrelated file changed (%d)", n)
+	}
+}

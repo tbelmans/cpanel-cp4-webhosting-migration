@@ -20,7 +20,8 @@ const (
 	Provisioning       = "PROVISIONING"
 	MigratingData      = "MIGRATING_DATA"
 	Verifying          = "VERIFYING"
-	Verified           = "VERIFIED" // passed, waiting for an operator to run the DNS step
+	Repairing          = "REPAIRING" // the AI repair is examining a copy that failed verification
+	Verified           = "VERIFIED"  // passed, waiting for an operator to run the DNS step
 	VerificationFailed = "VERIFICATION_FAILED"
 	DNSUpdated         = "DNS_UPDATED"
 	DNSManualRequired  = "DNS_MANUAL_REQUIRED"
@@ -40,6 +41,9 @@ const (
 	StepVerify    = "VERIFY"
 	StepDNS       = "DNS"
 	StepDone      = "DONE"
+	// StepRepair is not in the normal order: it runs after a VERIFY that
+	// failed, and VERIFY runs again after it.
+	StepRepair = "REPAIR"
 )
 
 // Steps lists the steps a job can be retried from.
@@ -169,6 +173,39 @@ type Report struct {
 	HomeSizeMB  int          `json:"homeSizeMb"`
 	FollowUps   []string     `json:"followUps"`   // not migrated: needs a person
 	DNSSwitched []string     `json:"dnsSwitched"` // domains pointed at CP4 by the DNS step
+	// AI is what the AI repair found and changed after a failed
+	// verification; nil when it never ran for this account.
+	AI *AIRepair `json:"ai,omitempty"`
+}
+
+// AIRepair is the outcome of the AI repair for one account: its last run's
+// conclusion, and every file it changed in any run.
+type AIRepair struct {
+	Runs       int        `json:"runs"`
+	RanAt      *time.Time `json:"ranAt"`
+	Cause      string     `json:"cause"`
+	Category   string     `json:"category"` // migration, platform, source, unknown
+	Summary    string     `json:"summary"`
+	NeedsHuman []string   `json:"needsHuman"`
+	Changes    []AIChange `json:"changes"`
+	// Stopped says why the last run ended early: limit, refusal, length,
+	// context or error; "" when it finished.
+	Stopped string `json:"stopped,omitempty"`
+	Model   string `json:"model,omitempty"`
+	// Tokens are summed over the runs.
+	InputTokens  int64 `json:"inputTokens"`
+	OutputTokens int64 `json:"outputTokens"`
+	// Undone is set when an operator put the original files back.
+	Undone bool `json:"undone,omitempty"`
+}
+
+// AIChange is one file the AI repair changed. Its original is next to it
+// on the CP4 server as <path>.pre-ai, unless the repair created the file.
+type AIChange struct {
+	Path    string `json:"path"` // relative to the account's home
+	Created bool   `json:"created,omitempty"`
+	Lines   int    `json:"lines"`
+	Reason  string `json:"reason"`
 }
 
 // ReportSite is one document root and the names it serves.
@@ -364,6 +401,11 @@ func Open(db *sql.DB) (*Store, error) {
 				return nil, fmt.Errorf("add column %s: %w", c.name, err)
 			}
 		}
+	}
+	// Earlier versions left the tick on a job that finished, which made the
+	// "selected" counters count accounts that need nothing any more.
+	if _, err := db.Exec("UPDATE migration_jobs SET selected = 0 WHERE selected = 1 AND status IN " + finishedSQL); err != nil {
+		return nil, fmt.Errorf("clear the selection of finished jobs: %w", err)
 	}
 	return &Store{db: db}, nil
 }
@@ -584,7 +626,7 @@ func (s *Store) Stats() (Stats, error) {
 			st.Pending += n
 		case Queued:
 			st.Queued += n
-		case Provisioning, MigratingData, Verifying:
+		case Provisioning, MigratingData, Verifying, Repairing:
 			st.InProgress += n
 		case DNSUpdated:
 			st.Migrated += n
@@ -630,13 +672,18 @@ type ServerSummary struct {
 	Removed         int    `json:"removed"`
 }
 
+// finishedSQL lists the statuses after which nothing more happens to a job.
+// The tick ("cleared for migration") means nothing there: it is taken off
+// when a job gets there and cannot be put on again.
+const finishedSQL = `('` + DNSUpdated + `', '` + CompletedNoDNS + `', '` + ClosedFailed + `')`
+
 // Servers summarises jobs per source server.
 func (s *Store) Servers() ([]ServerSummary, error) {
 	rows, err := s.db.Query(`SELECT source_server, COUNT(*),
-		SUM(selected = 1),
+		SUM(selected = 1 AND status NOT IN ` + finishedSQL + `),
 		SUM(status = 'PENDING'),
 		SUM(status = 'PENDING' AND selected = 1),
-		SUM(status IN ('QUEUED','PROVISIONING','MIGRATING_DATA','VERIFYING')),
+		SUM(status IN ('QUEUED','PROVISIONING','MIGRATING_DATA','VERIFYING','REPAIRING')),
 		SUM(status IN ('DNS_UPDATED', 'COMPLETED_NO_DNS')),
 		SUM(status IN ('VERIFIED','DNS_MANUAL_REQUIRED')),
 		SUM(status = 'VERIFICATION_FAILED' OR (status = 'FAILED' AND error_code <> 'MISSING_CP4_ORG')),
@@ -694,7 +741,7 @@ func (s *Store) SetRemoved(removed bool, ids []int) (int, error) {
 		return 0, errors.New("no ids")
 	}
 	q := `UPDATE migration_jobs SET removed_at = NOW(), removed_reason = '` + ReasonOperator + `', selected = 0 WHERE removed_at IS NULL
-		AND status NOT IN ('QUEUED', 'PROVISIONING', 'MIGRATING_DATA', 'VERIFYING')`
+		AND status NOT IN ('QUEUED', 'PROVISIONING', 'MIGRATING_DATA', 'VERIFYING', 'REPAIRING')`
 	if !removed {
 		q = `UPDATE migration_jobs SET removed_at = NULL, removed_reason = '' WHERE removed_at IS NOT NULL`
 	}
@@ -730,10 +777,14 @@ func (s *Store) SetSkipDNS(skip bool, ids []int) (int, error) {
 
 // SetSelected marks jobs as cleared (or not) for migration: the given ids,
 // or with no ids every job on server ("-" = no server) whose status is in
-// statuses (all statuses when empty). Returns how many rows changed.
+// statuses (all statuses when empty). A finished job is
+// never marked. Returns how many rows changed.
 func (s *Store) SetSelected(selected bool, ids []int, server string, statuses []string) (int, error) {
 	q := `UPDATE migration_jobs SET selected = ? WHERE selected <> ? AND removed_at IS NULL`
 	args := []any{selected, selected}
+	if selected {
+		q += " AND status NOT IN " + finishedSQL
+	}
 	switch {
 	case len(ids) > 0:
 		q += " AND id IN (?" + strings.Repeat(",?", len(ids)-1) + ")"
@@ -857,12 +908,13 @@ func (s *Store) Save(j *Job) error {
 		source_server = ?, cp4_project_id = ?, cp4_website_id = ?, cp4_demo_url = ?, target_server_ip = ?,
 		status = ?, next_step = ?, failed_step = ?, error_code = ?, error_message = ?,
 		nameservers_json = ?, is_xenius_ns = ?, diff_score = ?, verification_notes = ?, diff_preview = ?,
-		attempts = ?, target_json = ?, completed_at = ?
+		attempts = ?, target_json = ?, completed_at = ?,
+		selected = IF(? IN `+finishedSQL+`, 0, selected)
 		WHERE id = ?`,
 		j.SourceServer, nullInt(j.CP4ProjectID), nullInt(j.CP4WebsiteID), j.CP4DemoURL, j.TargetServerIP,
 		j.Status, j.NextStep, j.FailedStep, j.ErrorCode, nullStr(j.ErrorMessage),
 		string(ns), isX, score, nullStr(j.VerificationNotes), nullStr(j.DiffPreview),
-		j.Attempts, string(tgt), completed, j.ID)
+		j.Attempts, string(tgt), completed, j.Status, j.ID)
 	return err
 }
 
@@ -928,7 +980,7 @@ func (s *Store) Reopen(id int) (bool, error) {
 // operator's word, or seen by the DNS watch.
 func (s *Store) MarkDNSDone(id int) (bool, error) {
 	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'DNS_UPDATED', next_step = 'DONE', failed_step = '',
-		error_code = '', error_message = NULL, completed_at = NOW()
+		error_code = '', error_message = NULL, completed_at = NOW(), selected = 0
 		WHERE id = ? AND removed_at IS NULL AND status IN ('DNS_MANUAL_REQUIRED', 'VERIFIED')`, id)
 	if err != nil {
 		return false, err
@@ -995,7 +1047,7 @@ func (s *Store) Claim(exclude map[int]bool) (*Job, error) {
 // RequeueInterrupted puts jobs a previous run left mid-step back in the
 // queue. Every step is safe to run again.
 func (s *Store) RequeueInterrupted() (int, error) {
-	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'QUEUED' WHERE status IN ('PROVISIONING', 'MIGRATING_DATA', 'VERIFYING')`)
+	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'QUEUED' WHERE status IN ('PROVISIONING', 'MIGRATING_DATA', 'VERIFYING', 'REPAIRING')`)
 	if err != nil {
 		return 0, err
 	}

@@ -48,6 +48,29 @@ export function KpiBar({ config }: { config: Config | undefined }) {
     },
     onError: (e: Error) => toast("error", e.message),
   });
+  const autoRepair = useMutation({
+    mutationFn: (on: boolean) => api.setAutoRepair(on),
+    onSuccess: (r) => {
+      toast("ok", r.autoRepair ? "Auto repair turned on: the AI looks at every copy that fails verification" : "Auto repair turned off");
+      qc.invalidateQueries({ queryKey: ["config"] });
+    },
+    onError: (e: Error) => toast("error", e.message),
+  });
+  const flipAutoRepair = () => {
+    if (!config) return;
+    const on = !config.autoRepair;
+    if (
+      on &&
+      !confirm(
+        "Turn the automatic AI repair ON?\n\n" +
+          "After every failed verification the AI then reads the failing copy on CP4 (code, config and logs, with passwords masked) and repairs what the move broke. " +
+          "Verification runs again; when it passes, the job goes on to the DNS switch and the customer mail by itself, without anyone looking at the change first.\n\n" +
+          "Every changed file keeps its original as <file>.pre-ai, and the job panel lists the changes with an Undo button.",
+      )
+    )
+      return;
+    autoRepair.mutate(on);
+  };
   const flipAutoMail = () => {
     if (!config) return;
     const on = !config.autoMigratedMail;
@@ -195,6 +218,28 @@ export function KpiBar({ config }: { config: Config | undefined }) {
                 <span className="switch-knob" />
               </span>
               Auto mail: {config.autoMigratedMail ? "on" : "off"}
+            </button>
+          )}
+          {config && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={config.autoRepair}
+              className={`switch ${config.autoRepair ? "switch-on" : ""}`}
+              onClick={flipAutoRepair}
+              disabled={autoRepair.isPending || (!config.aiReady && !config.autoRepair)}
+              title={
+                !config.aiReady
+                  ? "The AI repair is not configured: set migration.ai.api_key in the config file."
+                  : config.autoRepair
+                    ? `After a failed verification the AI (${config.aiModel}) repairs the copy on CP4 and verification runs again. Click to turn off.`
+                    : "A failed verification waits for an operator. Click to let the AI repair the copy first."
+              }
+            >
+              <span className="switch-track">
+                <span className="switch-knob" />
+              </span>
+              Auto repair: {config.autoRepair ? "on" : "off"}
             </button>
           )}
           {s && (

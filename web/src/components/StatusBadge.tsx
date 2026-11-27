@@ -7,6 +7,7 @@ const LABELS: Record<Status, string> = {
   PROVISIONING: "Provisioning",
   MIGRATING_DATA: "Migrating data",
   VERIFYING: "Verifying",
+  REPAIRING: "AI repair running",
   VERIFIED: "Verified",
   VERIFICATION_FAILED: "Verification failed",
   DNS_UPDATED: "Live (DNS updated)",
@@ -34,9 +35,16 @@ export function JobStatus({ job }: { job: Job }) {
   } else if (job.status === "DNS_UPDATED") {
     mail = { sent: job.migratedEmailSentAt, to: job.migratedEmailTo, what: "Finished mail" };
   }
+  const ai = job.report?.ai;
+  const repaired = !!ai && !ai.undone && (ai.changes?.length ?? 0) > 0;
   return (
     <div className="job-status">
       <StatusBadge status={job.status} />
+      {repaired && (
+        <div className="mail-note" title={`The AI repair changed ${ai.changes!.length} file(s) on CP4: ${ai.changes!.map((c) => c.path).join(", ")}`}>
+          ✎ repaired by AI
+        </div>
+      )}
       {mail &&
         (mail.sent ? (
           <div className="mail-note score-good" title={[`Sent to ${mail.to}`, mail.extra].filter(Boolean).join(" · ")}>

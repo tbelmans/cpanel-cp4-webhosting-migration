@@ -40,7 +40,8 @@ export default function App() {
   const counts: Partial<Record<TabId, number>> = stats.data
     ? {
         servers: stats.data.selectedPending,
-        migrated: stats.data.migrated,
+        // What the tab lists: live on CP4, with DNS updated or left untouched.
+        migrated: stats.data.migrated + stats.data.completedNoDns,
         errors: stats.data.failed + stats.data.verificationFailed,
         dns: stats.data.dnsManual + stats.data.verified,
       }
