@@ -248,3 +248,52 @@ export interface AiRepair {
   /** An operator put the originals back. */
   undone?: boolean;
 }
+
+/** A cPanel server with the totals of its last mailbox scan. */
+export interface MailServer {
+  server: string;
+  /** A scan of this server is running right now. */
+  scanning: boolean;
+  /** Accounts with at least one mailbox. */
+  accounts: number;
+  domains: number;
+  mailboxes: number;
+  /** Mailboxes whose login is suspended. */
+  suspended: number;
+  /** Mailboxes without a quota. */
+  unlimited: number;
+  /** Sum of the quotas of the mailboxes that have one. */
+  quotaBytes: number;
+  usedBytes: number;
+  /** Left out of the numbers above: domains with mailboxes here whose MX points elsewhere. */
+  elsewhereDomains: number;
+  elsewhereMailboxes: number;
+  /** null: never scanned. */
+  scannedAt: string | null;
+  /** Accounts asked for in the last scan, and how many the server gave no answer for. */
+  checked: number;
+  failed: number;
+  /** Why the last scan failed; the totals are then those of the scan before. */
+  error: string;
+}
+
+/** The mailboxes of one domain of a hosting account. */
+export interface MailDomain {
+  server: string;
+  cpanelUser: string;
+  domain: string;
+  mailboxes: number;
+  suspended: number;
+  unlimited: number;
+  quotaBytes: number;
+  usedBytes: number;
+  /** The domain's MX points at this server; false: its mail goes elsewhere and it is not on the list. */
+  mxHere: boolean;
+  /** Where the domain's mail goes: its MX hosts and their addresses. */
+  mx: string;
+  scannedAt: string;
+  /** The hosting account in the job list; 0 and "" when it is not there (any more). */
+  jobId: number;
+  jobDomain: string;
+  jobStatus: Status | "";
+}

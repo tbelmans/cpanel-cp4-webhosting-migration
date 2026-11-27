@@ -38,6 +38,11 @@ type Worker struct {
 	autoRepair atomic.Bool
 	repairMu   sync.Mutex // the count of today's repair runs
 
+	// mailScans are the cPanel servers whose mailboxes are being listed
+	// right now (see mailscan.go).
+	mailMu    sync.Mutex
+	mailScans map[string]bool
+
 	mu      sync.Mutex
 	running map[int]context.CancelFunc
 

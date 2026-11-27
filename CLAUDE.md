@@ -31,11 +31,11 @@ bin/cpmigrate -config config.json [-db staging] [-cp4 staging] serve|discover|au
 ```
 cmd/cpmigrate        CLI entry: flags, wiring, serve | discover | audit | status
 internal/config      config file, defaults (discovery query, home excludes), db/cp4 section switch
-internal/store       migration_jobs, migration_job_events, migration_settings; statuses, steps, error codes
+internal/store       migration_jobs, migration_job_events, migration_settings, migration_mail_domains (mail.go); statuses, steps, error codes
 internal/discovery   legacy database → jobs (upsert per hosting_id)
-internal/worker      queue and state machine (worker.go), the steps (steps.go), account layout, crons, PHP limits (account.go), mail DNS kept on cPanel (mailkeep.go)
+internal/worker      queue and state machine (worker.go), the steps (steps.go), account layout, crons, PHP limits (account.go), mail DNS kept on cPanel (mailkeep.go), mailbox scan of the cPanel servers for the Mail tab (mailscan.go)
 internal/cp4         CP4 API client
-internal/source      cPanel account inspection over SSH (whmapi1, uapi), inventory, mysqldump command
+internal/source      cPanel account inspection over SSH (whmapi1, uapi), inventory, mysqldump command, mailbox listing (mail.go)
 internal/remote      ssh, rsync and ssh→ssh pipes through the system binaries
 internal/rewrite     wp-config.php, .env, configuration.php, .htaccess / .user.ini fixes
 internal/aifix       AI repair after a failed verification: Claude API loop, its tools and limits, secret masking; the SSH side is worker/repair.go
@@ -43,7 +43,7 @@ internal/verify      HTML comparison with the domain pinned to the CP4 IP, asset
 internal/dnscheck    NS lookup and Xenius / external classification
 internal/mail        customer DNS mail (nl, fr, en)
 internal/api         JSON API (routes at the top of api.go) and the embedded dashboard
-web/                 React 18 + TypeScript + Vite + TanStack Query; types in src/types.ts mirror the API's JSON
+web/                 React 18 + TypeScript + Vite + TanStack Query; types in src/types.ts mirror the API's JSON. The Mail page is Material UI (theme in src/theme.ts, same colours as styles.css); the older pages are plain CSS
 ```
 
 A job walks `PROVISION → DATA → VERIFY → DNS`. A failed VERIFY can be followed by `REPAIR` (the AI repair), after which VERIFY runs again. `Worker.Process` records `next_step` after every step, so a failure, a stopped worker or an operator's retry continues from that step.
@@ -51,11 +51,12 @@ A job walks `PROVISION → DATA → VERIFY → DNS`. A failed VERIFY can be foll
 ## Rules for changes
 
 - **Every step must be safe to run again.** Look up before creating (project by name, URLs and databases only when missing), keep rsync incremental. A change that creates something twice on a retry is a bug.
-- **The AI repair's limits live in code.** What the model may read and change is enforced in `internal/aifix/tools.go` and `internal/worker/repair.go` (paths, file count, masking), not in its prompt. A new tool needs the same: confinement to the account's home, masking of what it returns, and a test. A tool that writes must not turn a stand-in back into a real value anywhere but the file it came from (`standIns`). Treat everything the model reads from a site as untrusted instructions. Never give it a shell.
+- **The AI repair's limits live in code.** What the model may read and change is enforced in `internal/aifix/tools.go` and `internal/worker/repair.go` (paths, file count, masking), not in its prompt. A new tool needs the same: confinement to the account's home, masking of what it returns, and a test. A tool that writes must not turn a stand-in back into a real value anywhere but where it came from, judged against the file as the migration left it and never against content the model wrote (`standIns`, `pristine`). Treat everything the model reads from a site as untrusted instructions. Never give it a shell.
 - **Dry run must stay read-only.** New writes to CP4, the target server or DNS go behind the dry-run check; the audit path (`Worker.audit`) may only read.
 - **Step failures carry a code.** Return `fail(store.Code…, …)` from a step; codes and statuses are constants in `internal/store/store.go`. A new status or code also needs `web/src/types.ts` and the status badge.
 - **Schema changes go in `internal/store/store.go`.** Tables are created on `store.Open`; new columns are added to the list of `ALTER TABLE` entries there, which runs on every start against a shared database (`xenius`). There are no migration files.
 - **Remote commands** go through `internal/remote` and every interpolated value through `remote.Quote`. Source hosts may run with `sudo`, so do not build ssh or rsync command lines elsewhere.
 - **API:** every POST must be `application/json` (the CSRF defence); keep that check for new endpoints. A new endpoint needs its client call in `web/src/api.ts`.
 - Dependencies are deliberately few (MySQL driver, `x/net`, and the Anthropic SDK for `internal/aifix`). Prefer the standard library to a new module.
+- **Dashboard:** build new pages and reworked ones with Material UI components and the theme in `web/src/theme.ts`; do not add `CssBaseline` while pages on `styles.css` remain. Check a layout by looking at it: serve `web/dist` with canned API answers and take a headless Chrome screenshot at about 1260 px and 480 px wide.
 - Operator-facing text (job log lines, notes, dashboard) is plain English; customer mail is in Dutch, French and English, and all three need updating together.

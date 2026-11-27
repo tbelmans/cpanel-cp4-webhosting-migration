@@ -352,6 +352,23 @@ const settingsSchema = `CREATE TABLE IF NOT EXISTS migration_settings (
 	PRIMARY KEY (name)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
+// mailSchema holds the last mailbox scan of the cPanel servers: one row per
+// mail domain of an account (see mail.go).
+const mailSchema = `CREATE TABLE IF NOT EXISTS migration_mail_domains (
+	source_server VARCHAR(64)  NOT NULL,
+	cpanel_user   VARCHAR(64)  NOT NULL,
+	domain        VARCHAR(255) NOT NULL,
+	mailboxes     INT UNSIGNED NOT NULL DEFAULT 0,
+	suspended     INT UNSIGNED NOT NULL DEFAULT 0,
+	unlimited     INT UNSIGNED NOT NULL DEFAULT 0,
+	quota_bytes   BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	used_bytes    BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	mx_here       TINYINT(1)   NOT NULL DEFAULT 1,
+	mx            VARCHAR(255) NOT NULL DEFAULT '',
+	scanned_at    DATETIME     NOT NULL,
+	PRIMARY KEY (source_server, cpanel_user, domain)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+
 // Setting returns a stored setting and whether it is set.
 func (s *Store) Setting(name string) (string, bool, error) {
 	var v string
@@ -371,7 +388,7 @@ func (s *Store) SetSetting(name, value string) error {
 
 // Open creates the tables if needed.
 func Open(db *sql.DB) (*Store, error) {
-	for _, s := range []string{schema, eventsSchema, settingsSchema} {
+	for _, s := range []string{schema, eventsSchema, settingsSchema, mailSchema} {
 		if _, err := db.Exec(s); err != nil {
 			return nil, fmt.Errorf("create tables: %w", err)
 		}

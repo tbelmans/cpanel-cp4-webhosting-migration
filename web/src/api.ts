@@ -1,4 +1,4 @@
-import type { Config, DnsEmailPreview, Job, JobDetail, JobList, RetryStep, ServerSummary, Stats, Status, VisualResult } from "./types";
+import type { Config, DnsEmailPreview, Job, JobDetail, JobList, MailDomain, MailServer, RetryStep, ServerSummary, Stats, Status, VisualResult } from "./types";
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) {
@@ -89,6 +89,12 @@ export const api = {
   setAutoRepair: (enabled: boolean) => post<{ autoRepair: boolean }>("/settings/auto-repair", { enabled }),
   /** Sends a job that failed verification to the AI repair. */
   aiRepair: (id: number) => post<{ job: Job }>(`/jobs/${id}/retry`, { step: "REPAIR" }),
+  /** The cPanel servers with the totals of their last mailbox scan. */
+  mailServers: () => request<{ servers: MailServer[] }>("/mail"),
+  /** One server's mail domains from its last scan. */
+  mailDomains: (server: string) => request<{ server: string; domains: MailDomain[] }>(`/mail/domains?server=${encodeURIComponent(server)}`),
+  /** Start a mailbox scan of one server, or of all without a name. It only reads on the servers. */
+  mailScan: (server?: string) => post<{ started: string[] }>("/mail/scan", server ? { server } : {}),
   /** Puts back the files the AI repair changed. */
   aiUndo: (id: number) => post<{ restored: number; job: Job }>(`/jobs/${id}/ai-undo`),
   job: (id: number) => request<JobDetail>(`/jobs/${id}`),

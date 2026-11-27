@@ -5,6 +5,8 @@ import { KpiBar } from "./components/KpiBar";
 import { AllJobsView, DnsView, ErrorsView, MigratedView } from "./components/Views";
 import { JobDrawer } from "./components/JobDrawer";
 import { ServersView } from "./components/ServersView";
+import { MailView } from "./components/MailView";
+import { MailKpiBar } from "./components/MailKpiBar";
 import { ToastProvider } from "./components/Toasts";
 
 const TABS = [
@@ -13,11 +15,14 @@ const TABS = [
   { id: "migrated", label: "Migrated" },
   { id: "errors", label: "Errors & failed checks" },
   { id: "dns", label: "DNS action required" },
+  { id: "mail", label: "Mail" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
-/** The hash holds the tab and, optionally, the open job: #errors/42. */
+/** The hash holds the tab and, optionally, the open job: #errors/42. A tab's own address (/mail) opens it too. */
 function readHash(): { tab: TabId; job: number | null } {
+  const byPath = TABS.find((x) => window.location.pathname === "/" + x.id);
+  if (byPath) window.history.replaceState(null, "", "/" + (window.location.hash || "#" + byPath.id));
   const [t, j] = window.location.hash.replace(/^#/, "").split("/");
   const tab = (TABS.find((x) => x.id === t)?.id ?? "servers") as TabId;
   const job = j && /^\d+$/.test(j) ? Number(j) : null;
@@ -51,7 +56,8 @@ export default function App() {
   return (
     <ToastProvider>
       <div className="app">
-        <KpiBar config={config.data} />
+        {/* The Mail page has its own numbers in the header; the others show the migration's. */}
+        {tab === "mail" ? <MailKpiBar /> : <KpiBar config={config.data} />}
         {config.isError && <div className="inline-error">Could not load config: {(config.error as Error).message}</div>}
         <nav className="tabs" role="tablist">
           {TABS.map((t) => (
@@ -67,6 +73,7 @@ export default function App() {
           {tab === "migrated" && <MigratedView onOpen={open} config={config.data} />}
           {tab === "errors" && <ErrorsView onOpen={open} />}
           {tab === "dns" && <DnsView onOpen={open} config={config.data} />}
+          {tab === "mail" && <MailView onOpen={open} />}
         </main>
         {job !== null && <JobDrawer id={job} config={config.data} onClose={() => go(tab, null)} />}
       </div>

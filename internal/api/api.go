@@ -45,6 +45,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/jobs", s.listJobs)
 	mux.HandleFunc("GET /api/servers", s.servers)
 	mux.HandleFunc("GET /api/export/finished-domains.txt", s.exportFinishedDomains)
+	mux.HandleFunc("GET /api/mail", s.mailServers)
+	mux.HandleFunc("GET /api/mail/domains", s.mailDomains)
+	mux.HandleFunc("POST /api/mail/scan", s.mailScan)
 	mux.HandleFunc("POST /api/jobs/select", s.selectJobs)
 	mux.HandleFunc("POST /api/jobs/remove", s.removeJobs)
 	mux.HandleFunc("POST /api/jobs/retry-failed", s.retryFailed)
@@ -235,6 +238,76 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job, "events": events})
+}
+
+// mailServers lists the cPanel servers with the totals of their last
+// mailbox scan.
+func (s *Server) mailServers(w http.ResponseWriter, r *http.Request) {
+	sums, err := s.st.MailSummaries()
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	scanning := s.wk.MailScanning()
+	out := []map[string]any{}
+	for _, name := range s.wk.MailServers() {
+		v := sums[name]
+		row := map[string]any{
+			"server": name, "scanning": scanning[name], "accounts": v.Accounts, "domains": v.Domains, "mailboxes": v.Mailboxes,
+			"suspended": v.Suspended, "unlimited": v.Unlimited, "quotaBytes": v.QuotaBytes, "usedBytes": v.UsedBytes,
+			"elsewhereDomains": v.ElsewhereDomains, "elsewhereMailboxes": v.ElsewhereMailboxes,
+			"scannedAt": nil, "checked": 0, "failed": 0, "error": "",
+		}
+		if scan, ok, err := s.st.MailScanOf(name); err != nil {
+			s.fail(w, err)
+			return
+		} else if ok {
+			row["scannedAt"], row["checked"], row["failed"], row["error"] = scan.At, scan.Checked, scan.Failed, scan.Error
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
+}
+
+// mailDomains lists the mail domains of one server from its last scan.
+func (s *Server) mailDomains(w http.ResponseWriter, r *http.Request) {
+	server := r.URL.Query().Get("server")
+	if _, ok := s.cfg.Migration.CPanelServers[server]; !ok {
+		writeErr(w, http.StatusBadRequest, "server must be one of migration.cpanel_servers")
+		return
+	}
+	rows, err := s.st.MailDomains(server)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"server": server, "domains": rows})
+}
+
+// mailScan starts a mailbox scan of one cPanel server, or of all of them.
+// It only reads on those servers; the dashboard polls GET /api/mail for the
+// result.
+func (s *Server) mailScan(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Server string `json:"server"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var servers []string
+	if body.Server != "" {
+		if _, ok := s.cfg.Migration.CPanelServers[body.Server]; !ok {
+			writeErr(w, http.StatusBadRequest, "server must be one of migration.cpanel_servers")
+			return
+		}
+		servers = []string{body.Server}
+	}
+	started := s.wk.StartMailScan(servers)
+	if started == nil {
+		started = []string{}
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"started": started})
 }
 
 // exportFinishedDomains is a text file with the domain of every finished
