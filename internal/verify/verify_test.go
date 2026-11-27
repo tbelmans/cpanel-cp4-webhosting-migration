@@ -80,3 +80,37 @@ func TestEmptyListing(t *testing.T) {
 		}
 	}
 }
+
+func TestComparePageSameErrorStatus(t *testing.T) {
+	o := Options{Domain: "example.be", Threshold: 0.95}
+	login := func(token string) string {
+		return `<html><head><title>Home</title></head><body><h1>Mijn Joomla</h1>
+<p>Deze site is niet beschikbaar wegens onderhoud. Probeer het later nog eens.</p>
+<form><label>Gebruikersnaam</label><input name="username"><label>Wachtwoord</label><input type="password" name="password">
+<input type="hidden" name="` + token + `" value="1"><button>Inloggen</button></form></body></html>`
+	}
+	generic := `<html><body><h1>Service Unavailable</h1><p>The server is temporarily unable to service your request.</p></body></html>`
+	dbError := `<html><body><h1>Error establishing a database connection</h1></body></html>`
+	cases := []struct {
+		name            string
+		path            string
+		sp, tp          page
+		passed, skipped bool
+		note            string
+	}{
+		{"maintenance page on both", "/", page{status: 503, body: login("a1b2c3d4e5f60718293a4b5c6d7e8f90")}, page{status: 503, body: login("0f9e8d7c6b5a49382716f5e4d3c2b1a0")}, true, false, ""},
+		{"password on both", "/", page{status: 401, body: login("x")}, page{status: 401, body: login("x")}, true, false, ""},
+		{"same status, other page", "/", page{status: 503, body: login("x")}, page{status: 503, body: generic}, false, false, "both answer HTTP 503, but the pages differ"},
+		{"target works, source does not", "/", page{status: 503, body: login("x")}, page{status: 200, body: login("x")}, false, false, "source answered HTTP 503, target HTTP 200"},
+		{"server fault on both", "/", page{status: 500, body: generic}, page{status: 500, body: generic}, false, false, "broken on the old server"},
+		{"database error on both", "/", page{status: 503, body: dbError}, page{status: 503, body: dbError}, false, false, "shows an error"},
+		{"empty page on both", "/", page{status: 403}, page{status: 403}, false, false, "empty page"},
+		{"other pages are skipped", "/contact", page{status: 503, body: login("x")}, page{status: 503, body: login("x")}, false, true, "source answers HTTP 503"},
+	}
+	for _, c := range cases {
+		pr := comparePage(c.path, c.sp, c.tp, o)
+		if pr.Passed != c.passed || pr.Skipped != c.skipped || !strings.Contains(pr.Note, c.note) {
+			t.Errorf("%s: passed %v skipped %v score %.2f note %q", c.name, pr.Passed, pr.Skipped, pr.Score, pr.Note)
+		}
+	}
+}

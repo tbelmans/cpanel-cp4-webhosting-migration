@@ -13,7 +13,8 @@ type Creds struct {
 	Name, User, Pass, Host string
 }
 
-// File is a configuration file this package knows, relative to the docroot.
+// File is a configuration file this package knows, relative to the folder
+// of the site it belongs to.
 type File struct {
 	Path  string
 	Apply func(content string, c Creds) (string, int)
@@ -25,6 +26,19 @@ var Files = []File{
 	{Path: "wp-config.php", Apply: WPConfig},
 	{Path: ".env", Apply: DotEnv},
 	{Path: "configuration.php", Apply: Joomla},
+	{Path: "manager/includes/config.inc.php", Apply: MODX}, // MODX Evolution
+	{Path: "core/config/config.inc.php", Apply: MODX},      // MODX Revolution
+}
+
+// FileFor returns the known configuration file that the path p is (p is the
+// file's Path or ends in "/"+Path), or nil.
+func FileFor(p string) *File {
+	for i := range Files {
+		if p == Files[i].Path || strings.HasSuffix(p, "/"+Files[i].Path) {
+			return &Files[i]
+		}
+	}
+	return nil
 }
 
 // phpString renders s as a single-quoted PHP string literal.
@@ -145,6 +159,56 @@ func Joomla(content string, c Creds) (string, int) {
 	return content, n
 }
 
+// A quoted PHP string literal.
+const phpLiteral = `(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")`
+
+var (
+	reMODXVar = func(name string) *regexp.Regexp {
+		return regexp.MustCompile(`(?m)^(\s*\$` + name + `\s*=\s*)(` + phpLiteral + `)(\s*;)`)
+	}
+	reMODXServer = reMODXVar("database_server")
+	reMODXUser   = reMODXVar("database_user")
+	reMODXPass   = reMODXVar("database_password")
+	reMODXBase   = reMODXVar("dbase")
+	reMODXDSN    = reMODXVar("database_dsn")
+	reDSNHost    = regexp.MustCompile(`host=[^;'"]*`)
+	reDSNName    = regexp.MustCompile(`dbname=[^;'"]*`)
+)
+
+// MODX rewrites the database settings of a MODX configuration file
+// (Evolution: manager/includes/config.inc.php, Revolution:
+// core/config/config.inc.php): $database_server, $database_user,
+// $database_password, $dbase (Evolution writes the name in backticks, which
+// are kept) and the host and dbname of Revolution's $database_dsn. Only
+// done when the file sets both $dbase and $database_server.
+func MODX(content string, c Creds) (string, int) {
+	if !reMODXBase.MatchString(content) || !reMODXServer.MatchString(content) {
+		return content, 0
+	}
+	n := 0
+	set := func(re *regexp.Regexp, val func(old string) string) {
+		content = re.ReplaceAllStringFunc(content, func(m string) string {
+			n++
+			sub := re.FindStringSubmatch(m)
+			return sub[1] + val(sub[2]) + sub[3]
+		})
+	}
+	set(reMODXServer, func(string) string { return phpString(c.Host) })
+	set(reMODXUser, func(string) string { return phpString(c.User) })
+	set(reMODXPass, func(string) string { return phpString(c.Pass) })
+	set(reMODXBase, func(old string) string {
+		if strings.Contains(old, "`") {
+			return phpString("`" + c.Name + "`")
+		}
+		return phpString(c.Name)
+	})
+	set(reMODXDSN, func(old string) string {
+		old = reDSNHost.ReplaceAllLiteralString(old, "host="+c.Host)
+		return reDSNName.ReplaceAllLiteralString(old, "dbname="+c.Name)
+	})
+	return content, n
+}
+
 // WPDBName reads DB_NAME from a wp-config.php, or "".
 func WPDBName(content string) string {
 	m := regexp.MustCompile(`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]`).FindStringSubmatch(content)
@@ -166,6 +230,10 @@ func ConfiguredDBName(path, content string) string {
 		}
 	case "configuration.php":
 		if m := regexp.MustCompile(`public\s+\$db\s*=\s*['"]([^'"]+)['"]`).FindStringSubmatch(content); m != nil {
+			return m[1]
+		}
+	case "manager/includes/config.inc.php", "core/config/config.inc.php":
+		if m := regexp.MustCompile("(?m)^\\s*\\$dbase\\s*=\\s*['\"]`?([^`'\"]+)`?['\"]").FindStringSubmatch(content); m != nil {
 			return m[1]
 		}
 	}

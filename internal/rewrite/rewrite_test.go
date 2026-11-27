@@ -65,3 +65,72 @@ func TestJoomla(t *testing.T) {
 		t.Errorf("rewrote a non-Joomla file")
 	}
 }
+
+func TestMODX(t *testing.T) {
+	evo := "<?php\n$database_type     = 'mysqli';\n$database_server   = 'localhost';\n$database_user     = 'lamaison_adm';\n" +
+		"$database_password = 'old\\'pw';\n$database_connection_charset = 'utf8';\n$dbase             = '`lamaison_lmbl`';\n$table_prefix      = 'lmbl_';\n"
+	out, n := MODX(evo, creds)
+	if n != 4 {
+		t.Fatalf("evolution: replaced %d, want 4:\n%s", n, out)
+	}
+	for _, want := range []string{
+		"$database_server   = 'db1.internal';",
+		"$database_user     = 'c4user';",
+		`$database_password = 'p\'a"s$s\\w';`,
+		"$dbase             = '`c4db`';",
+		"$table_prefix      = 'lmbl_';",
+		"$database_type     = 'mysqli';",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("evolution: missing %s in:\n%s", want, out)
+		}
+	}
+	if got := ConfiguredDBName("manager/includes/config.inc.php", evo); got != "lamaison_lmbl" {
+		t.Errorf("evolution database name = %q", got)
+	}
+
+	revo := "<?php\n$database_type = 'mysql';\n$database_server = 'localhost';\n$database_user = \"modx\";\n$database_password = 'x';\n" +
+		"$dbase = 'modx_site';\n$database_dsn = 'mysql:host=localhost;dbname=modx_site;charset=utf8';\n$modx_core_path= '/home/u/public_html/core/';\n"
+	out, n = MODX(revo, creds)
+	if n != 5 {
+		t.Fatalf("revolution: replaced %d, want 5:\n%s", n, out)
+	}
+	for _, want := range []string{
+		"$dbase = 'c4db';",
+		"$database_dsn = 'mysql:host=db1.internal;dbname=c4db;charset=utf8';",
+		"$modx_core_path= '/home/u/public_html/core/';",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("revolution: missing %s in:\n%s", want, out)
+		}
+	}
+	if got := ConfiguredDBName("core/config/config.inc.php", revo); got != "modx_site" {
+		t.Errorf("revolution database name = %q", got)
+	}
+
+	// Another application's config.inc.php is left alone.
+	other := "<?php\n$database_server = 'localhost';\n$cfg['x'] = 1;\n"
+	if out, n := MODX(other, creds); n != 0 || out != other {
+		t.Errorf("unrelated file changed (%d)", n)
+	}
+}
+
+func TestFileFor(t *testing.T) {
+	for p, want := range map[string]string{
+		"/var/web/vd1/public_html/wp-config.php":                   "wp-config.php",
+		"/var/web/vd1/public_html/shop/.env":                       ".env",
+		"/var/web/vd1/public_html/manager/includes/config.inc.php": "manager/includes/config.inc.php",
+		"/var/web/vd1/public_html/x/core/config/config.inc.php":    "core/config/config.inc.php",
+		"configuration.php":                                        "configuration.php",
+		"/var/web/vd1/public_html/lib/config.inc.php":              "",
+		"/var/web/vd1/public_html/my-wp-config.php":                "",
+	} {
+		got := ""
+		if f := FileFor(p); f != nil {
+			got = f.Path
+		}
+		if got != want {
+			t.Errorf("FileFor(%q) = %q, want %q", p, got, want)
+		}
+	}
+}

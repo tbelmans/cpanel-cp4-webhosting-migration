@@ -4,6 +4,7 @@ package dnscheck
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -70,9 +71,14 @@ func lookupNS(ctx context.Context, zone, addr string) ([]string, error) {
 }
 
 func isNoSuchHost(err error) bool {
-	de, ok := err.(*net.DNSError)
-	return ok && (de.IsNotFound || strings.Contains(de.Err, "no such host"))
+	var de *net.DNSError
+	return errors.As(err, &de) && (de.IsNotFound || strings.Contains(de.Err, "no such host"))
 }
+
+// NotFound reports whether a Lookup error means the domain does not exist
+// in DNS at all (expired, deleted or never registered), as opposed to a
+// resolver that could not be reached.
+func NotFound(err error) bool { return isNoSuchHost(err) }
 
 // Classify compares nameservers with the Xenius ones. The domain counts as
 // Xenius' when at least minXenius of its nameservers are (all of them when

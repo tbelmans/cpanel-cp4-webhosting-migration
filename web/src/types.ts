@@ -181,6 +181,10 @@ export interface DnsEmailPreview {
 /** Migration done: live on CP4 (DNS switched or deliberately left alone). */
 /** Nothing more happens to these: live on CP4, or closed as failed by an operator. */
 export const FINISHED_STATUSES: Status[] = ["DNS_UPDATED", "COMPLETED_NO_DNS", "CLOSED_FAILED"];
+/** Migrated: live on CP4 (the Migrated tab and the "Finished" filter). */
+export const MIGRATED_STATUSES: Status[] = ["DNS_UPDATED", "COMPLETED_NO_DNS"];
+/** Waiting for an operator after an error (the Errors tab and the "With errors" filter). */
+export const ERROR_STATUSES: Status[] = ["FAILED", "VERIFICATION_FAILED"];
 
 /** One page of the visual check: screenshots of the old server and CP4. */
 export interface VisualPage {

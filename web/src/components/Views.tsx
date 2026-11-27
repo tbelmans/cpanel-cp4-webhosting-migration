@@ -2,13 +2,14 @@ import { useState } from "react";
 import type { Config, Job, RetryStep, Status } from "../types";
 import { ALL_STATUSES, RETRY_STEPS } from "../types";
 import { demoHref, fmtDate, fmtScore } from "../format";
+import { finishedDomainsUrl } from "../api";
 import { JobsTable, Stop, type Column } from "./JobsTable";
-import { StatusBadge, statusLabel } from "./StatusBadge";
+import { JobStatus, statusLabel } from "./StatusBadge";
 import { SiteLinks } from "./SiteLinks";
 import { DnsEmailDialog, canMailDns, canMailMigrated } from "./DnsEmailDialog";
 import { canUpdateDns, useJobActions } from "./actions";
 import { useHideFinished, withoutFinished } from "./hideFinished";
-import { FINISHED_STATUSES } from "../types";
+import { ERROR_STATUSES, FINISHED_STATUSES, MIGRATED_STATUSES } from "../types";
 
 type Open = (id: number) => void;
 
@@ -24,7 +25,7 @@ const domainCol: Column = {
     </div>
   ),
 };
-const statusCol: Column = { key: "status", header: "Status", render: (j) => <StatusBadge status={j.status} /> };
+const statusCol: Column = { key: "status", header: "Status", render: (j) => <JobStatus job={j} /> };
 const scoreCol: Column = {
   key: "score",
   header: "Diff score",
@@ -40,6 +41,14 @@ export function AllJobsView({ onOpen }: { onOpen: Open }) {
   const [search, setSearch] = useState("");
   const [hideFinished, setHideFinished] = useHideFinished();
   const toggle = (s: Status) => setSelected((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]));
+  // Quick filters: one click selects a group of statuses, a second click clears it.
+  const isPreset = (group: Status[]) => selected.length === group.length && group.every((s) => selected.includes(s));
+  const preset = (group: Status[]) => {
+    if (isPreset(group)) return setSelected([]);
+    // Finished jobs cannot be shown while they are hidden.
+    if (group.some((s) => FINISHED_STATUSES.includes(s))) setHideFinished(false);
+    setSelected(group);
+  };
   const columns: Column[] = [
     domainCol,
     { key: "client", header: "Client", render: (j) => <ClientCell job={j} /> },
@@ -59,6 +68,15 @@ export function AllJobsView({ onOpen }: { onOpen: Open }) {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
+        <div className="chips">
+          <span className="muted small">Show</span>
+          <button className={`chip ${isPreset(MIGRATED_STATUSES) ? "chip-on" : ""}`} onClick={() => preset(MIGRATED_STATUSES)} title="Migrations that are finished: live on CP4, DNS updated or left alone">
+            Finished
+          </button>
+          <button className={`chip ${isPreset(ERROR_STATUSES) ? "chip-on" : ""}`} onClick={() => preset(ERROR_STATUSES)} title="Migrations that failed a step or did not pass verification">
+            With errors
+          </button>
+        </div>
         <div className="chips">
           {ALL_STATUSES.filter((s) => !(hideFinished && FINISHED_STATUSES.includes(s))).map((s) => (
             <button key={s} className={`chip ${selected.includes(s) ? "chip-on" : ""}`} onClick={() => toggle(s)}>
@@ -141,7 +159,12 @@ export function MigratedView({ onOpen, config }: { onOpen: Open; config: Config 
   return (
     <>
       {mailJob && <DnsEmailDialog kind="migrated" job={mailJob} onClose={() => setMailJob(null)} />}
-      <JobsTable statuses={["DNS_UPDATED", "COMPLETED_NO_DNS"]} columns={columns} onOpen={onOpen} empty="Nothing migrated yet." />
+      <div className="view-actions">
+        <a className="btn" href={finishedDomainsUrl} download title="A text file with one domain per line: every account that is live on CP4 (DNS updated, or done with DNS untouched)">
+          Export domains (.txt)
+        </a>
+      </div>
+      <JobsTable statuses={MIGRATED_STATUSES} columns={columns} onOpen={onOpen} empty="Nothing migrated yet." />
     </>
   );
 }
@@ -215,7 +238,7 @@ export function ErrorsView({ onOpen }: { onOpen: Open }) {
       ),
     },
   ];
-  return <JobsTable statuses={["FAILED", "VERIFICATION_FAILED"]} columns={columns} onOpen={onOpen} empty="No errors. 🎉" />;
+  return <JobsTable statuses={ERROR_STATUSES} columns={columns} onOpen={onOpen} empty="No errors. 🎉" />;
 }
 
 export function DnsView({ onOpen, config }: { onOpen: Open; config: Config | undefined }) {

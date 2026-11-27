@@ -219,12 +219,37 @@ func comparePage(pth string, sp, tp page, o Options) PageResult {
 	pr := PageResult{Path: pth, SourceStatus: sp.status, TargetStatus: tp.status}
 	if sp.status != http.StatusOK {
 		// Broken or redirecting away on the old server already: nothing to
-		// hold the target to (the homepage is the exception).
+		// hold the target to.
 		if pth != "/" {
 			pr.Skipped, pr.Note = true, fmt.Sprintf("source answers HTTP %d", sp.status)
 			return pr
 		}
-		pr.Note = fmt.Sprintf("source answered HTTP %d", sp.status)
+		// The homepage is the exception, and a status other than 200 can be
+		// the site working as intended: a CMS in maintenance mode answers
+		// 503 with a login form, a protected site 401. It matches when CP4
+		// answers the same status with the same page. A server fault (500,
+		// 502, 504) or a PHP or database error on the page never does.
+		if tp.status != sp.status {
+			pr.Note = fmt.Sprintf("source answered HTTP %d, target HTTP %d", sp.status, tp.status)
+			return pr
+		}
+		if sp.status >= 500 && sp.status != http.StatusServiceUnavailable {
+			pr.Note = fmt.Sprintf("source and target both answer HTTP %d: the website is broken on the old server", sp.status)
+			return pr
+		}
+		if p := ErrorPattern(tp.body); p != "" {
+			pr.Note = fmt.Sprintf("source and target both answer HTTP %d, and the target page shows an error: %s", sp.status, p)
+			return pr
+		}
+		if strings.TrimSpace(sp.body) == "" {
+			pr.Note = fmt.Sprintf("source answered HTTP %d with an empty page", sp.status)
+			return pr
+		}
+		pr.Score = Ratio(tokens(Normalize(sp.body, o.Domain, "")), tokens(Normalize(tp.body, o.Domain, o.DemoHost)))
+		pr.Passed = pr.Score >= o.Threshold
+		if !pr.Passed {
+			pr.Note = fmt.Sprintf("source and target both answer HTTP %d, but the pages differ: similarity %.1f%% below threshold %.0f%%", sp.status, pr.Score*100, o.Threshold*100)
+		}
 		return pr
 	}
 	if tp.status != http.StatusOK {

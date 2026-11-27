@@ -4,7 +4,7 @@ import { api } from "../api";
 import type { Job, ServerSummary } from "../types";
 import { fmtDate } from "../format";
 import { JobsTable, type Column } from "./JobsTable";
-import { StatusBadge } from "./StatusBadge";
+import { JobStatus } from "./StatusBadge";
 import { useToast } from "./Toasts";
 import { BUSY, useJobActions } from "./actions";
 import { SiteLinks } from "./SiteLinks";
@@ -121,7 +121,7 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
           </span>
         ),
     },
-    { key: "status", header: "Status", className: "nowrap", render: (j) => <StatusBadge status={j.status} /> },
+    { key: "status", header: "Status", className: "nowrap", render: (j) => <JobStatus job={j} /> },
     {
       key: "dns",
       header: "Update DNS",
@@ -197,8 +197,11 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
                 <span className="server-name">{label(s.server)}</span>
                 {!s.configured && <span className="badge badge-err" title="Not in migration.cpanel_servers: its jobs cannot run">not configured</span>}
               </div>
-              <div className="server-total">{s.total}</div>
-              <div className="server-label">accounts</div>
+              <div className="server-total">
+                {s.migrated}
+                <span className="server-of">/{s.total}</span>
+              </div>
+              <div className="server-label">migrated</div>
               <div className="meter" title={`${s.migrated} migrated of ${s.total}`}>
                 <span style={{ width: s.total ? `${(s.migrated / s.total) * 100}%` : 0 }} />
               </div>
@@ -207,8 +210,6 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
                 <dd className="score-good">{s.selected}</dd>
                 <dt>Pending</dt>
                 <dd>{s.pending}</dd>
-                <dt>Migrated</dt>
-                <dd>{s.migrated}</dd>
                 <dt>Errors</dt>
                 <dd className={s.errors ? "score-bad" : ""}>{s.errors}</dd>
                 <dt>Closed as failed</dt>

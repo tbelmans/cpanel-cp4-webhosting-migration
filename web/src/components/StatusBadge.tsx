@@ -1,4 +1,5 @@
-import type { Status } from "../types";
+import type { Job, Status } from "../types";
+import { fmtDate } from "../format";
 
 const LABELS: Record<Status, string> = {
   PENDING: "Pending",
@@ -19,4 +20,33 @@ export const statusLabel = (s: Status) => LABELS[s] ?? s;
 
 export function StatusBadge({ status }: { status: Status }) {
   return <span className={`badge st-${status.toLowerCase()}`}>{statusLabel(status)}</span>;
+}
+
+/**
+ * The status with, under it, whether the customer has been mailed: the DNS
+ * instructions while the customer still has to change DNS, the "migration
+ * finished" mail once the site is live.
+ */
+export function JobStatus({ job }: { job: Job }) {
+  let mail: { sent: string | null; to: string; what: string; extra?: string } | null = null;
+  if (job.status === "DNS_MANUAL_REQUIRED" && job.isXeniusNs === false) {
+    mail = { sent: job.dnsEmailSentAt, to: job.dnsEmailTo, what: "DNS mail", extra: job.dnsTicketNumber ? `ticket #${job.dnsTicketNumber}` : "" };
+  } else if (job.status === "DNS_UPDATED") {
+    mail = { sent: job.migratedEmailSentAt, to: job.migratedEmailTo, what: "Finished mail" };
+  }
+  return (
+    <div className="job-status">
+      <StatusBadge status={job.status} />
+      {mail &&
+        (mail.sent ? (
+          <div className="mail-note score-good" title={[`Sent to ${mail.to}`, mail.extra].filter(Boolean).join(" · ")}>
+            ✓ {mail.what} sent {fmtDate(mail.sent)}
+          </div>
+        ) : (
+          <div className="mail-note warn-text" title={["The customer has not been mailed yet", mail.extra && `${mail.extra} is open`].filter(Boolean).join(" · ")}>
+            ✗ {mail.what} not sent
+          </div>
+        ))}
+    </div>
+  );
 }

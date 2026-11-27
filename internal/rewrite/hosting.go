@@ -139,6 +139,22 @@ func HomePaths(content, oldHome, newHome string) (string, int) {
 
 var rePHPBinary = regexp.MustCompile(`(^|[\s;&|(])(/usr/local/bin/php|/usr/bin/php|/opt/cpanel/ea-php\d+/root/usr/bin/php(-cgi)?|/opt/alt/php\d+/usr/bin/php(-cgi)?|/usr/local/bin/ea-php\d+|ea-php\d+)(\s|$)`)
 
+var reDirectoryIndex = regexp.MustCompile(`(?mi)^\s*DirectoryIndex\s`)
+
+// IndexOrderLine is what IndexOrder adds.
+const IndexOrderLine = "DirectoryIndex index.php index.html index.htm"
+
+// IndexOrder makes a folder that holds both index.php and index.html open
+// index.php, as it does on cPanel (CP4's web server tries index.html
+// first). It puts a DirectoryIndex line at the top of the .htaccess, unless
+// the file already sets one.
+func IndexOrder(htaccess string) (string, bool) {
+	if reDirectoryIndex.MatchString(htaccess) {
+		return htaccess, false
+	}
+	return "# [cpmigrate] cPanel opens index.php before index.html\n" + IndexOrderLine + "\n" + htaccess, true
+}
+
 // CronCommand adapts a cron command to CP4: the home path and cPanel's PHP
 // binaries ("php" on CP4 is the site's version).
 func CronCommand(cmd, oldHome, newHome string) string {

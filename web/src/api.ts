@@ -31,6 +31,9 @@ const post = <T>(path: string, body?: unknown) =>
   // (a cross-site form cannot send one).
   request<T>(path, { method: "POST", body: JSON.stringify(body ?? {}) });
 
+/** A text file with the domain of every finished migration, one per line (a download, not JSON). */
+export const finishedDomainsUrl = "/api/export/finished-domains.txt";
+
 export interface JobQuery {
   status?: Status[];
   q?: string;

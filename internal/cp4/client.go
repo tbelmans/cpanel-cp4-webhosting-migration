@@ -626,11 +626,16 @@ func (c *Client) Crons(ctx context.Context, appID, componentID int) ([]Cron, err
 }
 
 // CreateCron adds a cron job (schedule: five cron fields) and returns it.
-func (c *Client) CreateCron(ctx context.Context, appID, componentID int, name, command, schedule string) (*Cron, error) {
+// systemID is the server it runs on (CP4's selectedSystem, as the customer
+// panel sends it); 0 leaves the choice to CP4.
+func (c *Client) CreateCron(ctx context.Context, appID, componentID, systemID int, name, command, schedule string) (*Cron, error) {
 	var resp struct {
 		Cron Cron `json:"cron"`
 	}
 	body := map[string]any{"name": name, "command": command, "schedule": schedule}
+	if systemID > 0 {
+		body["selectedSystem"] = systemID
+	}
 	if err := c.do(ctx, http.MethodPost, fmt.Sprintf("/apps/%d/components/%d/crons", appID, componentID), body, &resp); err != nil {
 		return nil, err
 	}
@@ -649,6 +654,58 @@ func (c *Client) GetCron(ctx context.Context, appID, componentID, cronID int) (*
 
 func (c *Client) DeleteCron(ctx context.Context, appID, componentID, cronID int) error {
 	return c.do(ctx, http.MethodDelete, fmt.Sprintf("/apps/%d/components/%d/crons/%d", appID, componentID, cronID), nil, nil)
+}
+
+// cronJob is a node of CP4's job history: the task that installs a cron on
+// the server and what went wrong in it.
+type cronJob struct {
+	Msg     string          `json:"msg"`
+	EClass  string          `json:"eClass"`
+	EID     int             `json:"eId"`
+	System  json.RawMessage `json:"system"`
+	ExcCode json.RawMessage `json:"excCode"`
+	ExcMsg  string          `json:"excMsg"`
+	Jobs    []cronJob       `json:"jobs"`
+}
+
+// CronFailure returns what CP4's job history says went wrong with a cron
+// that ended in a failed status: every error message of its tasks, with the
+// task and the system it ran on. "" when the history holds no error for it.
+func (c *Client) CronFailure(ctx context.Context, componentID, cronID int) (string, error) {
+	var roots []struct {
+		ID int `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/jobs/history/appcomponent/%d?limit=20", componentID), nil, &roots); err != nil {
+		return "", err
+	}
+	var found []string
+	var walk func(n cronJob)
+	walk = func(n cronJob) {
+		if n.ExcMsg != "" && n.EID == cronID && strings.HasSuffix(n.EClass, "Cron") {
+			line := n.Msg
+			if sys := strings.Trim(string(n.System), `"`); sys != "" && sys != "null" {
+				line += " (system " + sys + ")"
+			}
+			if code := strings.Trim(string(n.ExcCode), `"`); code != "" && code != "null" {
+				line += ", code " + code
+			}
+			found = append(found, line+": "+n.ExcMsg)
+		}
+		for _, k := range n.Jobs {
+			walk(k)
+		}
+	}
+	for _, r := range roots {
+		var tree cronJob
+		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/jobs/history/root/%d", r.ID), nil, &tree); err != nil {
+			continue
+		}
+		walk(tree)
+		if len(found) > 0 {
+			break // newest first: the latest attempt for this cron
+		}
+	}
+	return strings.Join(found, "; "), nil
 }
 
 // ---- systems ---------------------------------------------------------------

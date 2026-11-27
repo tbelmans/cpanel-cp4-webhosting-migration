@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -588,12 +587,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 			return fail(store.CodeData, "find configuration files: %v", err)
 		}
 		for _, p := range configs {
-			var f *rewrite.File
-			for i := range rewrite.Files {
-				if path.Base(p) == rewrite.Files[i].Path {
-					f = &rewrite.Files[i]
-				}
-			}
+			f := rewrite.FileFor(p)
 			if f == nil {
 				continue
 			}
@@ -607,7 +601,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 				// Only the main site's own config falls back to the package
 				// database; another one names a database that is not the
 				// account's (or none).
-				if path.Dir(p) != t.TargetDocroot {
+				if strings.TrimSuffix(p, "/"+f.Path) != t.TargetDocroot {
 					lg.Warn("%s names no database of this account; left as it is", rel)
 					continue
 				}
@@ -627,6 +621,9 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 	// cPanel leftovers: php_value lines, PHP handlers, /home paths; the
 	// account's PHP settings; memory limit and extensions; cron jobs.
 	if err := w.fixSiteFiles(ctx, job, dst, lg); err != nil {
+		return err
+	}
+	if err := w.fixIndexOrder(ctx, job, dst, lg); err != nil {
 		return err
 	}
 	w.applyPHPLimits(ctx, job, dst, lg)
@@ -679,6 +676,15 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		sourceIP = job.Target.SourceIP
 		lg.Info("%s points at %s, not at the cPanel server (%s): the copy is compared with the cPanel server itself", job.Domain, strings.Join(where, ", "), sourceIP)
 	}
+	if sourceIP == "" && job.Target.SourceIP != "" {
+		if _, err := dnscheck.Lookup(ctx, job.Domain, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin); dnscheck.NotFound(err) {
+			sourceIP = job.Target.SourceIP
+			lg.Info("%s does not exist in DNS: the copy is compared with the cPanel server itself (%s)", job.Domain, sourceIP)
+		}
+	}
+	// With the live website on another system nobody sees this copy: what
+	// the comparison finds is recorded, and does not hold the job up.
+	liveAt, liveElsewhere := w.allElsewhere(ctx, job, lg)
 	res, err := verify.Compare(ctx, verify.Options{
 		Domain: job.Domain, TargetIP: job.TargetServerIP, SourceIP: sourceIP, DemoHost: demoHost,
 		Threshold: w.cfg.Migration.VerifyThreshold, Timeout: w.cfg.VerifyTimeout(),
@@ -686,6 +692,9 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	})
 	if res != nil {
 		job.DiffPreview = res.DiffPreview
+	}
+	if err != nil && liveElsewhere {
+		return w.passElsewhere(job, liveAt, []string{err.Error()}, lg)
 	}
 	if err != nil {
 		job.Status = store.VerificationFailed
@@ -704,11 +713,16 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		switch {
 		case p.Skipped:
 			lg.Info("  %s: skipped (%s)", p.Path, p.Note)
+		case p.Passed && p.SourceStatus != 200:
+			lg.Info("  %s: %.1f%% (the old server and CP4 both answer HTTP %d with this page)", p.Path, p.Score*100, p.SourceStatus)
 		case p.Passed:
 			lg.Info("  %s: %.1f%%", p.Path, p.Score*100)
 		default:
 			lg.Warn("  %s: %s", p.Path, p.Note)
 		}
+	}
+	if res.Passed && !res.EmptySite && res.SourceStatus != 200 {
+		job.VerificationNotes = fmt.Sprintf("the old server and CP4 both answer HTTP %d with the same page (a site in maintenance mode or behind a login)", res.SourceStatus)
 	}
 	for _, b := range res.BrokenAssets {
 		lg.Warn("  asset %s", b)
@@ -728,6 +742,9 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 			notes = append(notes, vis.Notes()...)
 		}
 		job.VerificationNotes = strings.Join(append(notes, extra...), "; ")
+	}
+	if liveElsewhere && (!res.Passed || (vis != nil && !vis.Passed) || len(extra) > 0) {
+		return w.passElsewhere(job, liveAt, strings.Split(job.VerificationNotes, "; "), lg)
 	}
 	if !res.Passed || (vis != nil && !vis.Passed) || len(extra) > 0 {
 		job.Status = store.VerificationFailed
@@ -750,6 +767,21 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		return errStop
 	}
 	// Verified: the staging copy is no longer needed.
+	_ = os.RemoveAll(filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)))
+	return nil
+}
+
+// passElsewhere ends VERIFY for an account whose live website runs on
+// another system. Its files and databases are on CP4, and no visitor sees
+// that copy, so a difference with the cPanel server is written down for a
+// person instead of stopping the migration; the DNS step then leaves DNS
+// alone and finishes the job.
+func (w *Worker) passElsewhere(job *store.Job, where, notes []string, lg *jobLog) error {
+	diff := strings.Join(notes, "; ")
+	job.VerificationNotes = fmt.Sprintf("not held up: the live website runs elsewhere (%s). The copy on CP4 differs from the cPanel server: %s", strings.Join(where, ", "), diff)
+	job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+	job.Target.Report.AddFollowUp(fmt.Sprintf("The live website of %s runs elsewhere (%s); the copy on CP4 differs from the cPanel server: %s", job.Domain, strings.Join(where, ", "), diff))
+	lg.Warn("the live website runs elsewhere (%s): the migration goes on although the copy on CP4 differs from the cPanel server: %s", strings.Join(where, ", "), diff)
 	_ = os.RemoveAll(filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)))
 	return nil
 }
@@ -865,7 +897,7 @@ func (w *Worker) setBillingEnd(ctx context.Context, job *store.Job, lg *jobLog) 
 func (w *Worker) checkNS(ctx context.Context, job *store.Job, lg *jobLog) (*dnscheck.Result, error) {
 	r, err := dnscheck.Lookup(ctx, job.Domain, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin)
 	if err != nil {
-		return nil, fail(store.CodeDNS, "NS lookup: %v", err)
+		return nil, fail(store.CodeDNS, "NS lookup: %w", err)
 	}
 	job.Nameservers = r.Nameservers
 	isX := r.IsXenius
@@ -887,6 +919,17 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 		job.CompletedAt = &now
 		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
 		lg.Info("DNS left alone for this account (update DNS is off); migration complete")
+		return nil
+	}
+	if dnscheck.NotFound(err) {
+		// No such domain: nothing to switch and nobody to mail.
+		now := time.Now()
+		job.Status = store.CompletedNoDNS
+		job.CompletedAt = &now
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		note := fmt.Sprintf("%s does not exist in DNS (expired or deleted), so there is no DNS to change", job.Domain)
+		job.Target.Report.AddFollowUp(note)
+		lg.Info("%s; migration complete", note)
 		return nil
 	}
 	if err != nil {

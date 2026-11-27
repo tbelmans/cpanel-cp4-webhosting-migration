@@ -71,3 +71,24 @@ func TestCronCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexOrder(t *testing.T) {
+	out, changed := IndexOrder("RewriteEngine On\n")
+	if !changed || !strings.HasPrefix(out, "# [cpmigrate]") || !strings.Contains(out, "\n"+IndexOrderLine+"\nRewriteEngine On\n") {
+		t.Errorf("changed %v:\n%s", changed, out)
+	}
+	// Running it again changes nothing.
+	if again, changed := IndexOrder(out); changed || again != out {
+		t.Errorf("second run changed the file")
+	}
+	// The site's own choice is kept; a commented line is not a choice.
+	if _, changed := IndexOrder("  directoryindex home.html\n"); changed {
+		t.Errorf("an existing DirectoryIndex was overridden")
+	}
+	if _, changed := IndexOrder("# DirectoryIndex index.html\n"); !changed {
+		t.Errorf("a commented DirectoryIndex counted as set")
+	}
+	if out, changed := IndexOrder(""); !changed || !strings.HasSuffix(out, IndexOrderLine+"\n") {
+		t.Errorf("empty file: %q", out)
+	}
+}

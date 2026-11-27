@@ -276,7 +276,7 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 	r.PHPSettings = nil
 	home := remote.Quote(t.TargetHome)
 	// Only files that mention something to change; logs and caches skipped.
-	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env `+
+	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php `+
 		`--exclude-dir=logs --exclude-dir=sessions --exclude-dir=varnish --exclude-dir=node_modules --exclude-dir=.git `+
 		`-e 'php_(admin_)?(value|flag)' -e 'x-httpd-' -e 'lsphp' -e %s . 2>/dev/null | head -2000 || true`, home, remote.Quote(t.SourceHome))
 	out, err := dst.Run(ctx, find)
@@ -373,6 +373,40 @@ func writeKeepingOriginal(ctx context.Context, h remote.Host, p, content string)
 	return err
 }
 
+// fixIndexOrder gives a site folder that holds both index.php and
+// index.html the order it had on cPanel, where index.php comes first; on
+// CP4 the same folder would open index.html.
+func (w *Worker) fixIndexOrder(ctx context.Context, job *store.Job, dst remote.Host, lg *jobLog) error {
+	t := &job.Target
+	for _, dir := range siteDirs(t) {
+		if strings.ContainsAny(dir, "'\"`$\\") {
+			continue
+		}
+		q := remote.Quote(dir)
+		both, err := dst.Run(ctx, fmt.Sprintf("cd %s 2>/dev/null && test -f index.php && { test -f index.html || test -f index.htm; } && echo both || true", q))
+		if err != nil || strings.TrimSpace(both) != "both" {
+			continue
+		}
+		p := dir + "/.htaccess"
+		rel := strings.TrimPrefix(p, t.TargetHome+"/")
+		content, _ := dst.Run(ctx, "cat "+remote.Quote(p)+" 2>/dev/null || true")
+		next, changed := rewrite.IndexOrder(content)
+		if !changed {
+			continue
+		}
+		if content == "" {
+			_, err = dst.RunInput(ctx, "cat > "+remote.Quote(p+".tmp")+" && mv "+remote.Quote(p+".tmp")+" "+remote.Quote(p), strings.NewReader(next))
+		} else {
+			err = writeKeepingOriginal(ctx, dst, p, next)
+		}
+		if err != nil {
+			return fail(store.CodeData, "write %s: %v", rel, err)
+		}
+		lg.Info("%s: index.php now opens before index.html, as on cPanel", rel)
+	}
+	return nil
+}
+
 // siteDirs are the absolute target folders of every site.
 func siteDirs(t *store.Target) []string {
 	var ds []string
@@ -396,8 +430,12 @@ func (w *Worker) siteConfigs(ctx context.Context, job *store.Job, dst remote.Hos
 	if len(dirs) == 0 {
 		dirs = []string{remote.Quote(t.TargetDocroot)}
 	}
-	out, err := dst.Run(ctx, "find "+strings.Join(dirs, " ")+` -maxdepth 3 -type f \( -name wp-config.php -o -name configuration.php -o -name .env \) `+
-		`-not -path '*/node_modules/*' -not -path '*/vendor/*' -not -path '*/wp-content/*' 2>/dev/null | sort -u || true`)
+	// MODX keeps its config two folders inside the site, so that search
+	// goes two levels deeper.
+	skip := `-not -path '*/node_modules/*' -not -path '*/vendor/*' -not -path '*/wp-content/*' 2>/dev/null`
+	out, err := dst.Run(ctx, "{ find "+strings.Join(dirs, " ")+` -maxdepth 3 -type f \( -name wp-config.php -o -name configuration.php -o -name .env \) `+skip+
+		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' \) `+skip+
+		"; } | sort -u || true")
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +595,7 @@ func (w *Worker) migrateCrons(ctx context.Context, job *store.Job, lg *jobLog) {
 			continue
 		}
 		name := fmt.Sprintf("cpanel cron %d", i+1)
-		cr, err := w.cp4.CreateCron(ctx, t.AppID, t.PHPComponentID, name, c.Command, c.Schedule)
+		cr, err := w.cp4.CreateCron(ctx, t.AppID, t.PHPComponentID, t.SystemID, name, c.Command, c.Schedule)
 		if err != nil {
 			c.Status, c.Note = "failed", err.Error()
 			lg.Warn("cron %q: %v", c.Schedule+" "+c.Command, err)
@@ -566,7 +604,9 @@ func (w *Worker) migrateCrons(ctx context.Context, job *store.Job, lg *jobLog) {
 		}
 		c.CronID = cr.ID
 		status := cr.Status
-		for deadline := time.Now().Add(2 * time.Minute); status == "creating" && time.Now().Before(deadline); {
+		// CP4 can take minutes before it runs the task, and only then says
+		// whether the server accepted the cron.
+		for deadline := time.Now().Add(6 * time.Minute); status == "creating" && time.Now().Before(deadline); {
 			select {
 			case <-ctx.Done():
 				return
@@ -584,10 +624,19 @@ func (w *Worker) migrateCrons(ctx context.Context, job *store.Job, lg *jobLog) {
 			c.Status, c.Note = "created", "CP4 is still setting it up"
 			lg.Info("cron submitted (CP4 still busy): %s %s", c.Schedule, c.Command)
 		default:
+			// The status says only that it failed; the reason is in CP4's
+			// job history (read before the cron is removed again).
+			reason, herr := w.cp4.CronFailure(ctx, t.PHPComponentID, cr.ID)
+			switch {
+			case herr != nil:
+				reason = "CP4 job history not readable: " + herr.Error()
+			case reason == "":
+				reason = "CP4's job history holds no error for it"
+			}
 			_ = w.cp4.DeleteCron(ctx, t.AppID, t.PHPComponentID, cr.ID)
-			c.CronID, c.Status, c.Note = 0, "failed", "CP4: "+status
-			lg.Warn("cron %s %s: CP4 reported %s", c.Schedule, c.Command, status)
-			r.AddFollowUp(fmt.Sprintf("Cron job not created in CP4 (%s): %s %s", status, c.Schedule, c.Command))
+			c.CronID, c.Status, c.Note = 0, "failed", "CP4: "+status+": "+reason
+			lg.Warn("cron %s %s: CP4 reported %s (cron %d on component %d): %s", c.Schedule, c.Command, status, cr.ID, t.PHPComponentID, reason)
+			r.AddFollowUp(fmt.Sprintf("Cron job not created in CP4 (%s): %s %s — %s", status, c.Schedule, c.Command, reason))
 		}
 		_ = w.st.Save(job)
 	}

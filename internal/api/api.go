@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -43,6 +44,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/jobs", s.listJobs)
 	mux.HandleFunc("GET /api/servers", s.servers)
+	mux.HandleFunc("GET /api/export/finished-domains.txt", s.exportFinishedDomains)
 	mux.HandleFunc("POST /api/jobs/select", s.selectJobs)
 	mux.HandleFunc("POST /api/jobs/remove", s.removeJobs)
 	mux.HandleFunc("POST /api/jobs/retry-failed", s.retryFailed)
@@ -228,6 +230,29 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job, "events": events})
+}
+
+// exportFinishedDomains is a text file with the domain of every finished
+// migration (live on CP4: DNS updated or left alone), one per line.
+func (s *Server) exportFinishedDomains(w http.ResponseWriter, r *http.Request) {
+	domains, err := s.st.Domains([]string{store.DNSUpdated, store.CompletedNoDNS})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="finished-domains-`+time.Now().Format("2006-01-02")+`.txt"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, domainLines(domains))
+}
+
+// domainLines is one domain per line, each line ended (an empty file when
+// there are none).
+func domainLines(domains []string) string {
+	if len(domains) == 0 {
+		return ""
+	}
+	return strings.Join(domains, "\n") + "\n"
 }
 
 func (s *Server) dnsInstructions(w http.ResponseWriter, r *http.Request) {

@@ -519,6 +519,33 @@ func (s *Store) List(f Filter) ([]*Job, int, error) {
 	return jobs, total, rows.Err()
 }
 
+// Domains returns the domain of every job in one of the statuses (removed
+// jobs left out), sorted by name.
+func (s *Store) Domains(statuses []string) ([]string, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(statuses))
+	for i, st := range statuses {
+		args[i] = st
+	}
+	rows, err := s.db.Query(`SELECT domain FROM migration_jobs WHERE removed_at IS NULL AND status IN (?`+
+		strings.Repeat(",?", len(statuses)-1)+`) ORDER BY domain`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // Stats are the dashboard's counters.
 type Stats struct {
 	Total              int  `json:"total"`
