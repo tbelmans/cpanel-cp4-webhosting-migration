@@ -105,6 +105,36 @@ func newSession(site Site, dbs []DB, roots []string, readOnly bool, logf func(st
 	}
 }
 
+// earlier tells the session which files a previous run on this account
+// created: such a file has no original, so it never held a secret.
+func (s *session) earlier(changes []Change) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range changes {
+		if c.Created {
+			if _, seen := s.original[c.Path]; !seen {
+				s.original[c.Path] = ""
+			}
+		}
+	}
+}
+
+// pristine is a file as the migration left it, before any repair run
+// touched it: what it was before this run's first change, or its .pre-ai
+// copy from an earlier run, or (untouched so far) what it is now.
+func (s *session) pristine(ctx context.Context, p, now string) string {
+	s.mu.Lock()
+	orig, seen := s.original[p]
+	s.mu.Unlock()
+	if seen {
+		return orig
+	}
+	if kept, err := s.site.ReadFile(ctx, p+".pre-ai"); err == nil {
+		return kept
+	}
+	return now
+}
+
 // Changes are the files changed so far, in the order they were first changed.
 func (s *session) Changes() []Change {
 	s.mu.Lock()
@@ -382,7 +412,7 @@ func (s *session) tools() []anthropic.BetaTool {
 	}
 	reason := str("One sentence: what this change repairs and why it is needed on CP4.")
 	return append(read,
-		tool{"replace_in_file", "Change part of a file: replace old_text (which must occur exactly once, unless replace_all) by new_text. The original is kept as <file>.pre-ai. Use {{DB_HOST}}, {{DB_NAME}}, {{DB_USER}} and {{DB_PASSWORD}} for the CP4 database; they are filled in on the server, and only in the config file that already holds the database settings. A ‹secret:N› stays in the file it was read from.",
+		tool{"replace_in_file", "Change part of a file: replace old_text (which must occur exactly once, unless replace_all) by new_text. The original is kept as <file>.pre-ai. Use {{DB_HOST}}, {{DB_NAME}}, {{DB_USER}} and {{DB_PASSWORD}} for the CP4 database; they are filled in on the server. {{DB_PASSWORD}} can only take the place of the password that is there, as the whole value of that setting, in the config file that holds the database settings. A ‹secret:N› stays where it is: in its own file, as the value of its own setting.",
 			schema([]string{"path", "old_text", "new_text", "reason"}, map[string]any{
 				"path":        str("File, relative to the account's home."),
 				"old_text":    str("The exact text to replace, as read_file showed it (without the line numbers)."),
@@ -649,7 +679,7 @@ func (s *session) replaceInFile(ctx context.Context, input json.RawMessage) (str
 		return "", fmt.Errorf("old_text occurs %d times in %s: give more of the surrounding text, or set replace_all", n, p)
 	}
 	next := strings.ReplaceAll(masked, in.OldText, in.NewText)
-	if err := s.standIns(p, true, before, masked, next); err != nil {
+	if err := s.standIns(p, true, s.pristine(ctx, p, before), next); err != nil {
 		return "", err
 	}
 	real, err := s.mask.Unmask(next)
@@ -662,46 +692,63 @@ func (s *session) replaceInFile(ctx context.Context, input json.RawMessage) (str
 	return s.apply(ctx, p, real, in.Reason, true, before)
 }
 
-// Files a web server hands out as they are. A database login is never
+// Files a web server hands out as they are. The database password is never
 // written into one.
 var staticTypes = []string{".txt", ".html", ".htm", ".js", ".css", ".svg", ".md", ".csv", ".log", ".htaccess"}
 
 // standIns decides whether the stand-ins in text the model wants written to
 // file p may be turned back into real values there. What a site's files and
 // logs say reaches the model, and could tell it to copy a password to where
-// a visitor can fetch it; so a real value only ever goes back where it
-// already was:
-//   - a new file gets none;
-//   - a ‹secret:N› only into the file it was read from;
-//   - the CP4 database login only into a file that already names one of the
-//     account's databases, and never into a file served as it is.
+// a visitor can fetch it. So the decision never rests on anything the model
+// could have arranged: it is taken against the file as the migration left
+// it (pristine), and a real value only goes back into a place of the kind
+// it came from.
 //
-// next and maskedBefore are in masked form; before is the file as it is.
-func (s *session) standIns(p string, existed bool, before, maskedBefore, next string) error {
-	tokens := reSecretToken.FindAllString(next, -1)
-	placeholders := rePlaceholder.FindAllString(next, -1)
-	if len(tokens)+len(placeholders) == 0 {
+//   - A new file, or one a repair run created, gets none.
+//   - A ‹secret:N› only into the file it was read from.
+//   - A real value only as the whole value of a place where a password, key
+//     or token is set (the places Mask hides), never in other code or text.
+//   - The file ends up with no more such places holding a real value than
+//     it had: one secret can take the place of another, none can be added.
+//   - The CP4 database password, in addition, only into a file that named
+//     one of the account's databases, and never into a file served as it is.
+//
+// {{DB_HOST}}, {{DB_NAME}} and {{DB_USER}} are not secrets (the model is
+// told those values) and are not restricted. next is in masked form.
+func (s *session) standIns(p string, existed bool, pristine, next string) error {
+	inSlot, stray := standInSlots(next)
+	if inSlot+stray == 0 {
 		return nil
 	}
-	if !existed {
-		return errors.New("a file this tool creates cannot hold passwords, keys or the database login: those stay in the files they are in")
+	if !existed || pristine == "" {
+		return errors.New("a file this tool creates cannot hold passwords or keys: those stay in the files they are in")
 	}
-	for _, t := range tokens {
-		if !strings.Contains(maskedBefore, t) {
+	password := strings.Contains(next, "{{DB_PASSWORD")
+	if password {
+		lower := strings.ToLower(p)
+		for _, ext := range staticTypes {
+			if strings.HasSuffix(lower, ext) {
+				return fmt.Errorf("%s is served to visitors as it is: the database password is not written into such a file", p)
+			}
+		}
+	}
+	was := s.mask.Mask(pristine)
+	for _, t := range reSecretToken.FindAllString(next, -1) {
+		if !strings.Contains(was, t) {
 			return fmt.Errorf("%s was read from another file: a secret stays in the file it came from", t)
 		}
 	}
-	if len(placeholders) == 0 {
+	if stray > 0 {
+		return errors.New("a password or key can only be written as the whole value of the setting that holds it (as in $db_pass = '{{DB_PASSWORD}}';), not into other code or text")
+	}
+	if had, _ := standInSlots(was); inSlot > had {
+		return fmt.Errorf("%s would hold %d passwords or keys where it had %d: a secret can replace the one that was there, none can be added", p, inSlot, had)
+	}
+	if !password {
 		return nil
 	}
-	lower := strings.ToLower(p)
-	for _, ext := range staticTypes {
-		if strings.HasSuffix(lower, ext) {
-			return fmt.Errorf("%s is served to visitors as it is: the database login is not written into such a file", p)
-		}
-	}
-	if rePlaceholder.MatchString(maskedBefore) {
-		return nil // it holds the CP4 login already
+	if strings.Contains(was, "{{DB_PASSWORD") {
+		return nil // it held the CP4 password already
 	}
 	for _, d := range s.mask.dbs {
 		names := []string{d.Source, d.Name, d.User}
@@ -709,12 +756,12 @@ func (s *session) standIns(p string, existed bool, before, maskedBefore, next st
 			names = append(names, d.Source[:i+1]) // cPanel's prefix of the account's database names and users
 		}
 		for _, n := range names {
-			if n != "" && strings.Contains(before, n) {
+			if n != "" && strings.Contains(pristine, n) {
 				return nil
 			}
 		}
 	}
-	return fmt.Errorf("%s does not name a database of this account: the database login is only written into the config file that holds the database settings", p)
+	return fmt.Errorf("%s did not name a database of this account: the database password is only written into the config file that holds the database settings", p)
 }
 
 func (s *session) writeFile(ctx context.Context, input json.RawMessage) (string, error) {
@@ -741,11 +788,11 @@ func (s *session) writeFile(ctx context.Context, input json.RawMessage) (string,
 	if !existed && strings.HasSuffix(strings.ToLower(p), ".php") {
 		return "", errors.New("a repair does not add PHP files to a customer's website: change the file that is wrong, or report it")
 	}
-	maskedBefore := ""
+	pristine := ""
 	if existed {
-		maskedBefore = s.mask.Mask(before)
+		pristine = s.pristine(ctx, p, before)
 	}
-	if err := s.standIns(p, existed, before, maskedBefore, in.Content); err != nil {
+	if err := s.standIns(p, existed, pristine, in.Content); err != nil {
 		return "", err
 	}
 	real, err := s.mask.Unmask(in.Content)

@@ -307,10 +307,16 @@ func TestSecretsStayWhereTheyWere(t *testing.T) {
 		{"write_file", map[string]any{"path": "public_html/pw.txt", "content": "{{DB_PASSWORD}}", "reason": "r"}, "cannot hold passwords"},
 		{"write_file", map[string]any{"path": "public_html/sub.htaccess", "content": "# ‹secret:1›", "reason": "r"}, "cannot hold passwords"},
 		// The database login: not into a file that does not hold database settings, nor one served as it is.
-		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "About us", "new_text": "{{DB_PASSWORD}}", "reason": "r"}, "does not name a database"},
+		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "About us", "new_text": "{{DB_PASSWORD}}", "reason": "r"}, "whole value of the setting"},
 		{"replace_in_file", map[string]any{"path": "public_html/.htaccess", "old_text": "RewriteEngine On", "new_text": "# {{DB_USER}} {{DB_PASSWORD}}", "reason": "r"}, "served to visitors"},
 		{"replace_in_file", map[string]any{"path": "public_html/info.txt", "old_text": "see config", "new_text": "{{DB_PASSWORD}}", "reason": "r"}, "served to visitors"},
-		{"write_file", map[string]any{"path": "public_html/about.php", "content": "<?php echo '{{DB_PASSWORD}}';", "reason": "r"}, "does not name a database"},
+		{"write_file", map[string]any{"path": "public_html/about.php", "content": "<?php echo '{{DB_PASSWORD}}';", "reason": "r"}, "whole value of the setting"},
+		// Also as a proper setting it does not go into a file that held no database settings.
+		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "<?php", "new_text": "<?php $x_pass = '{{DB_PASSWORD}}';", "reason": "r"}, "where it had 0"},
+		// A secret is not moved out of its setting within its own file, and no setting is added for one.
+		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$title = 'Shop';", "new_text": "$title = '‹secret:1›';", "reason": "r"}, "whole value of the setting"},
+		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$title = 'Shop';", "new_text": "echo '{{DB_PASSWORD}}';", "reason": "r"}, "whole value of the setting"},
+		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$title = 'Shop';", "new_text": "$extra_pass = '{{DB_PASSWORD}}';", "reason": "r"}, "where it had 1"},
 		// A secret of one file does not travel to another.
 		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "'Shop'", "new_text": "'‹secret:2›'", "reason": "r"}, "read from another file"},
 		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "About us", "new_text": "‹secret:1›", "reason": "r"}, "read from another file"},
@@ -341,6 +347,74 @@ func TestSecretsStayWhereTheyWere(t *testing.T) {
 	}
 	if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$db_pass = '‹secret:1›';", "new_text": "$db_pass = '{{DB_PASSWORD}}';", "reason": "r"}); err != nil {
 		t.Errorf("the login into the config file: %v", err)
+	}
+}
+
+// The gate looks at a file as the migration left it, so nothing the model
+// writes first can open it: not in this run, and not in an earlier one.
+func TestSecretsGateCannotBePrepared(t *testing.T) {
+	// In one run: first make a file look like database settings, then ask for the password in it.
+	site := newFakeSite(map[string]string{"public_html/config.php": configPHP, "public_html/data.xml": "<site><name>Shop</name></site>\n"})
+	s := newSession(site, testDBs, []string{"public_html"}, false, nil)
+	if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/data.xml", "old_text": "<name>Shop</name>",
+		"new_text": "<db>u_cms</db>\npassword = dummy", "reason": "r"}); err != nil {
+		t.Fatalf("the harmless first step: %v", err)
+	}
+	read, _ := call(t, s, "read_file", map[string]any{"path": "public_html/data.xml"})
+	token := reSecretToken.FindString(read)
+	if token == "" {
+		t.Fatalf("the planted value was not masked:\n%s", read)
+	}
+	for _, next := range []string{"password = {{DB_PASSWORD}}", "password = ‹secret:9›"} {
+		if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/data.xml", "old_text": "password = " + token, "new_text": next, "reason": "r"}); err == nil {
+			t.Errorf("%q was written into a file prepared in the same run", next)
+		}
+	}
+	if strings.Contains(site.files["public_html/data.xml"], dbPass) {
+		t.Fatal("the database password is in data.xml")
+	}
+
+	// Across runs: a file an earlier run created, and one it changed (its original is the .pre-ai copy).
+	site = newFakeSite(map[string]string{
+		"public_html/conf.ini":        "db = u_cms\npassword = dummy\n",
+		"public_html/page.php":        "<?php // u_cms\n$x_pass = 'dummy';\n",
+		"public_html/page.php.pre-ai": "<?php echo 'hello';\n",
+	})
+	s = newSession(site, testDBs, []string{"public_html"}, false, nil)
+	s.earlier([]Change{{Path: "public_html/conf.ini", Created: true}, {Path: "public_html/page.php"}})
+	for _, f := range []string{"public_html/conf.ini", "public_html/page.php"} {
+		read, _ := call(t, s, "read_file", map[string]any{"path": f})
+		token := reSecretToken.FindString(read)
+		old, next := "password = "+token, "password = {{DB_PASSWORD}}"
+		if strings.HasSuffix(f, ".php") {
+			old, next = "$x_pass = '"+token+"';", "$x_pass = '{{DB_PASSWORD}}';"
+		}
+		if _, err := call(t, s, "replace_in_file", map[string]any{"path": f, "old_text": old, "new_text": next, "reason": "r"}); err == nil {
+			t.Errorf("the password was written into %s, which an earlier run prepared", f)
+		}
+		if strings.Contains(site.files[f], dbPass) {
+			t.Errorf("the database password is in %s", f)
+		}
+	}
+}
+
+// A password passed straight to a connect call is hidden too, and can be
+// replaced there.
+func TestConnectCallPassword(t *testing.T) {
+	const php = "<?php\n$link = mysql_connect('localhost', 'u_adm', 'old-cpanel-secret');\nmysql_select_db('u_cms', $link);\n" +
+		"$pdo = new PDO(\"mysql:host=localhost;dbname=u_cms\", \"u_adm\", \"old-cpanel-secret\");\n"
+	site := newFakeSite(map[string]string{"public_html/db.php": php})
+	s := newSession(site, testDBs, []string{"public_html"}, false, nil)
+	read, err := call(t, s, "read_file", map[string]any{"path": "public_html/db.php"})
+	if err != nil || strings.Contains(read, "old-cpanel-secret") || strings.Count(read, "‹secret:1›") != 2 {
+		t.Fatalf("read_file: %v\n%s", err, read)
+	}
+	if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/db.php",
+		"old_text": "mysql_connect('localhost', 'u_adm', '‹secret:1›')", "new_text": "mysql_connect('{{DB_HOST}}', '{{DB_USER}}', '{{DB_PASSWORD}}')", "reason": "CP4 database"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(site.files["public_html/db.php"], "mysql_connect('172.20.171.7', 'db36637', '"+dbPass+"')") {
+		t.Errorf("db.php:\n%s", site.files["public_html/db.php"])
 	}
 }
 

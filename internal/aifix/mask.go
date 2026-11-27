@@ -49,7 +49,17 @@ var (
 	reDefineSingle = regexp.MustCompile(`(?i)(define\s*\(\s*['"]\w*(?:` + secretWords + `)\w*['"]\s*,\s*')((?:[^'\\\n]|\\.)*)(')`)
 	reDefineDouble = regexp.MustCompile(`(?i)(define\s*\(\s*['"]\w*(?:` + secretWords + `)\w*['"]\s*,\s*")((?:[^"\\\n]|\\.)*)(")`)
 	// DB_PASSWORD=x   smtp.password = x   (env and ini files, no quotes)
-	reSecretBare = regexp.MustCompile(`(?im)^(\s*(?:export\s+)?[\w.\-]*(?:` + secretWords + `)[\w.\-]*\s*=\s*)([^\s'"#;{‹][^\s#;]*)()$`)
+	reSecretBare = regexp.MustCompile(`(?im)^(\s*(?:export\s+)?[\w.\-]*(?:` + secretWords + `)[\w.\-]*\s*=\s*)([^\s'"#;][^\s#;]*)()$`)
+	// mysql_connect('host', 'user', 'x')   new mysqli(...)   new PDO($dsn, 'user', 'x'): the third argument
+	reConnectSingle = regexp.MustCompile(`(?i)((?:mysqli?_p?connect|new\s+mysqli|new\s+PDO)\s*\(\s*[^,()]+,\s*[^,()]+,\s*')((?:[^'\\\n]|\\.)*)(')`)
+	reConnectDouble = regexp.MustCompile(`(?i)((?:mysqli?_p?connect|new\s+mysqli|new\s+PDO)\s*\(\s*[^,()]+,\s*[^,()]+,\s*")((?:[^"\\\n]|\\.)*)(")`)
+
+	// secretPatterns find the places where a password, key or token is
+	// set; group 2 is its value. Mask hides those values, and a real value
+	// is only ever written back into such a place (see standIns).
+	secretPatterns = []*regexp.Regexp{reDefineSingle, reDefineDouble, reSecretSingle, reSecretDouble, reSecretBare, reConnectSingle, reConnectDouble}
+	// A stand-in for a real secret: the CP4 database password or a hidden value.
+	reRealStandIn = regexp.MustCompile(`‹secret:\d+›|\{\{DB_PASSWORD(?::[^}]*)?\}\}`)
 
 	reSecretToken = regexp.MustCompile(`‹secret:(\d+)›`)
 	rePlaceholder = regexp.MustCompile(`\{\{DB_(HOST|NAME|USER|PASSWORD)(?::([^}]*))?\}\}`)
@@ -85,7 +95,7 @@ func (m *masker) Mask(text string) string {
 			text = strings.ReplaceAll(text, d.Pass, passwordPlaceholder(m.dbs, i))
 		}
 	}
-	for _, re := range []*regexp.Regexp{reDefineSingle, reDefineDouble, reSecretSingle, reSecretDouble, reSecretBare} {
+	for _, re := range secretPatterns {
 		text = re.ReplaceAllStringFunc(text, func(s string) string {
 			sub := re.FindStringSubmatch(s)
 			v := sub[2]
@@ -96,6 +106,33 @@ func (m *masker) Mask(text string) string {
 		})
 	}
 	return text
+}
+
+// secretSlots are the [start, end) ranges in text of the values that sit
+// where a password, key or token is set.
+func secretSlots(text string) map[[2]int]bool {
+	slots := map[[2]int]bool{}
+	for _, re := range secretPatterns {
+		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+			slots[[2]int{m[4], m[5]}] = true
+		}
+	}
+	return slots
+}
+
+// standInSlots counts the stand-ins for real secrets in masked text, and
+// how many of them are not exactly the value of a place where a secret is
+// set.
+func standInSlots(masked string) (inSlot, stray int) {
+	slots := secretSlots(masked)
+	for _, m := range reRealStandIn.FindAllStringIndex(masked, -1) {
+		if slots[[2]int{m[0], m[1]}] {
+			inSlot++
+		} else {
+			stray++
+		}
+	}
+	return inSlot, stray
 }
 
 // MaskLog also hides who visited: client addresses and e-mail addresses.

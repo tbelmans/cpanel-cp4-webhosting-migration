@@ -194,6 +194,7 @@ func Run(ctx context.Context, cfg Config, in Input, site Site, logf func(level, 
 		return nil, errors.New("the account's website folders are not known")
 	}
 	s := newSession(site, in.Databases, in.SiteDirs, in.ReadOnly, logf)
+	s.earlier(in.Earlier)
 	// The first message carries log lines and the check's notes: they are
 	// masked like everything a tool returns.
 	in.Notes, in.Diagnosis = s.mask.MaskLog(in.Notes), s.mask.MaskLog(in.Diagnosis)
