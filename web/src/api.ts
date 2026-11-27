@@ -92,6 +92,12 @@ export const api = {
   pause: () => post<{ paused: boolean }>("/queue/pause"),
   resume: () => post<{ paused: boolean }>("/queue/resume"),
   retry: (id: number, step?: RetryStep) => post<{ job: Job }>(`/jobs/${id}/retry`, step ? { step } : {}),
+  /** Queue every FAILED job on a server again, each from the step it failed in. */
+  retryFailed: (server: string) => post<{ queued: number; skipped: number }>("/jobs/retry-failed", { server }),
+  /** Give up on a job that cannot be finished; no retry takes it afterwards. */
+  close: (id: number, reason: string) => post<{ job: Job }>(`/jobs/${id}/close`, { reason }),
+  /** Make a closed job an ordinary failed one again. */
+  reopen: (id: number) => post<{ job: Job }>(`/jobs/${id}/reopen`),
   approve: (id: number) => post<{ job: Job }>(`/jobs/${id}/approve`),
   dnsDone: (id: number) => post<{ job: Job }>(`/jobs/${id}/dns-done`),
   /** Point the domain at CP4 in the CP4 zone now (Xenius nameservers only). */

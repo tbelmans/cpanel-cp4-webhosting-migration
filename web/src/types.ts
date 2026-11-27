@@ -9,7 +9,8 @@ export type Status =
   | "DNS_UPDATED"
   | "DNS_MANUAL_REQUIRED"
   | "COMPLETED_NO_DNS"
-  | "FAILED";
+  | "FAILED"
+  | "CLOSED_FAILED";
 
 export const ALL_STATUSES: Status[] = [
   "PENDING",
@@ -23,6 +24,7 @@ export const ALL_STATUSES: Status[] = [
   "DNS_MANUAL_REQUIRED",
   "COMPLETED_NO_DNS",
   "FAILED",
+  "CLOSED_FAILED",
 ];
 
 export type Step = "" | "DISCOVER" | "PROVISION" | "DATA" | "VERIFY" | "DNS";
@@ -62,6 +64,8 @@ export interface Stats {
   selectedPending: number;
   /** Migrated, DNS left alone on purpose. */
   completedNoDns: number;
+  /** Given up on by an operator; nothing retries these. */
+  closedFailed: number;
   paused: boolean;
   running: number;
 }
@@ -148,7 +152,11 @@ export interface ServerSummary {
   migrated: number;
   waiting: number;
   errors: number;
+  /** FAILED jobs a retry can get past (not the ones without a CP4 organisation). */
+  failed: number;
   missingOrg: number;
+  /** CLOSED_FAILED: given up on by an operator. */
+  closed: number;
   removed: number;
 }
 
@@ -171,7 +179,8 @@ export interface DnsEmailPreview {
 }
 
 /** Migration done: live on CP4 (DNS switched or deliberately left alone). */
-export const FINISHED_STATUSES: Status[] = ["DNS_UPDATED", "COMPLETED_NO_DNS"];
+/** Nothing more happens to these: live on CP4, or closed as failed by an operator. */
+export const FINISHED_STATUSES: Status[] = ["DNS_UPDATED", "COMPLETED_NO_DNS", "CLOSED_FAILED"];
 
 /** One page of the visual check: screenshots of the old server and CP4. */
 export interface VisualPage {

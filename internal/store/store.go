@@ -26,6 +26,10 @@ const (
 	DNSManualRequired  = "DNS_MANUAL_REQUIRED"
 	CompletedNoDNS     = "COMPLETED_NO_DNS" // migrated and verified; DNS left alone on purpose (skip_dns)
 	Failed             = "FAILED"
+	// ClosedFailed: an operator gave up on the account (domain not
+	// registered, customer left, …). Nothing retries it; only Reopen
+	// brings it back.
+	ClosedFailed = "CLOSED_FAILED"
 )
 
 // Steps, in order. A job's next_step is where it resumes.
@@ -54,6 +58,7 @@ const (
 	CodeDNS          = "DNS_FAILED"
 	CodeInterrupted  = "INTERRUPTED"
 	CodeInvalidInput = "INVALID_INPUT"
+	CodeClosed       = "CLOSED_BY_OPERATOR"
 )
 
 const schema = `CREATE TABLE IF NOT EXISTS migration_jobs (
@@ -528,6 +533,7 @@ type Stats struct {
 	MissingOrg         int  `json:"missingOrg"`
 	SelectedPending    int  `json:"selectedPending"` // what Run batch would take
 	CompletedNoDNS     int  `json:"completedNoDns"`
+	ClosedFailed       int  `json:"closedFailed"`
 	Paused             bool `json:"paused"`
 	Running            int  `json:"running"`
 }
@@ -563,6 +569,8 @@ func (s *Store) Stats() (Stats, error) {
 			st.VerificationFailed += n
 		case DNSManualRequired:
 			st.DNSManual += n
+		case ClosedFailed:
+			st.ClosedFailed += n
 		case Failed:
 			if code == CodeMissingOrg {
 				st.MissingOrg += n
@@ -589,7 +597,9 @@ type ServerSummary struct {
 	Migrated        int    `json:"migrated"`
 	Waiting         int    `json:"waiting"` // VERIFIED or DNS_MANUAL_REQUIRED
 	Errors          int    `json:"errors"`
+	Failed          int    `json:"failed"` // FAILED with a cause a retry can get past: what "Retry failed" takes
 	MissingOrg      int    `json:"missingOrg"`
+	Closed          int    `json:"closed"` // CLOSED_FAILED: given up on by an operator
 	Removed         int    `json:"removed"`
 }
 
@@ -603,7 +613,9 @@ func (s *Store) Servers() ([]ServerSummary, error) {
 		SUM(status IN ('DNS_UPDATED', 'COMPLETED_NO_DNS')),
 		SUM(status IN ('VERIFIED','DNS_MANUAL_REQUIRED')),
 		SUM(status = 'VERIFICATION_FAILED' OR (status = 'FAILED' AND error_code <> 'MISSING_CP4_ORG')),
-		SUM(status = 'FAILED' AND error_code = 'MISSING_CP4_ORG')
+		SUM(status = 'FAILED' AND error_code = 'MISSING_CP4_ORG'),
+		SUM(status = 'FAILED' AND error_code <> 'MISSING_CP4_ORG'),
+		SUM(status = 'CLOSED_FAILED')
 		FROM migration_jobs WHERE removed_at IS NULL GROUP BY source_server ORDER BY source_server = '', source_server`)
 	if err != nil {
 		return nil, err
@@ -613,7 +625,7 @@ func (s *Store) Servers() ([]ServerSummary, error) {
 	for rows.Next() {
 		var v ServerSummary
 		if err := rows.Scan(&v.Server, &v.Total, &v.Selected, &v.Pending, &v.SelectedPending, &v.InProgress,
-			&v.Migrated, &v.Waiting, &v.Errors, &v.MissingOrg); err != nil {
+			&v.Migrated, &v.Waiting, &v.Errors, &v.MissingOrg, &v.Failed, &v.Closed); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -845,6 +857,39 @@ func (s *Store) Transition(id int, from []string, to, nextStep string) (bool, er
 	}
 	res, err := s.db.Exec(`UPDATE migration_jobs SET status = ?, next_step = ?, failed_step = '', error_code = '', error_message = NULL
 		WHERE id = ? AND removed_at IS NULL AND status IN (?`+strings.Repeat(",?", len(from)-1)+`)`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// Closable are the statuses an operator may close as failed: everything a
+// worker is not acting on and that is not live on CP4.
+var Closable = []string{Pending, Failed, VerificationFailed, Verified, DNSManualRequired}
+
+// Close ends a job as CLOSED_FAILED with the operator's reason. The step it
+// stopped in is kept. It reports whether the job was in a closable status.
+func (s *Store) Close(id int, reason string) (bool, error) {
+	args := []any{ClosedFailed, CodeClosed, reason, id}
+	for _, f := range Closable {
+		args = append(args, f)
+	}
+	res, err := s.db.Exec(`UPDATE migration_jobs SET status = ?, error_code = ?, error_message = ?, selected = 0
+		WHERE id = ? AND removed_at IS NULL AND status IN (?`+strings.Repeat(",?", len(Closable)-1)+`)`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// Reopen turns a closed job into an ordinary failed one, which can be
+// retried again.
+func (s *Store) Reopen(id int) (bool, error) {
+	res, err := s.db.Exec(`UPDATE migration_jobs SET status = ?, error_code = '',
+		error_message = CONCAT('Reopened by an operator. It was closed as failed: ', COALESCE(error_message, ''))
+		WHERE id = ? AND removed_at IS NULL AND status = ?`, Failed, id, ClosedFailed)
 	if err != nil {
 		return false, err
 	}

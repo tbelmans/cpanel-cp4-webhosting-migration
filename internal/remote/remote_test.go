@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSudoWrapsCommand(t *testing.T) {
@@ -39,5 +40,34 @@ func TestSudoQuotingRoundTrip(t *testing.T) {
 	}
 	if string(got) != string(want) || strings.Contains(string(got), "DEFINER") {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// A reader that fails before it has read everything must not leave the
+// writer, and with it the caller, waiting forever.
+func TestPipeCmdsReaderExitsEarly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	from := exec.CommandContext(ctx, "sh", "-c", "head -c 5000000 /dev/zero")
+	to := exec.CommandContext(ctx, "sh", "-c", "echo 'ERROR 1045 (28000): Access denied' >&2; exit 1")
+	start := time.Now()
+	_, _, toErr, toMsg, err := pipeCmds(from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("took %s: the writer was left waiting", time.Since(start))
+	}
+	if toErr == nil || !strings.Contains(toMsg, "Access denied") {
+		t.Errorf("reader error = %v, message %q", toErr, toMsg)
+	}
+}
+
+func TestPipeCmdsPassesData(t *testing.T) {
+	from := exec.Command("sh", "-c", "head -c 3000000 /dev/zero")
+	to := exec.Command("sh", "-c", "test $(wc -c) -eq 3000000")
+	fromErr, _, toErr, toMsg, err := pipeCmds(from, to)
+	if err != nil || fromErr != nil || toErr != nil {
+		t.Errorf("err %v, writer %v, reader %v (%s)", err, fromErr, toErr, toMsg)
 	}
 }

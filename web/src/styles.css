@@ -133,6 +133,7 @@ input[type="number"] { width: 80px; }
 .st-verification_failed, .st-failed { background: var(--bad-bg); color: var(--bad); }
 .st-dns_updated { background: var(--good-bg); color: var(--good); }
 .st-completed_no_dns { background: var(--good-bg); color: var(--muted); }
+.st-closed_failed { background: var(--bad-bg); color: var(--muted); }
 
 /* Tabs */
 .tabs { display: flex; gap: 4px; margin: 16px 0 0; border-bottom: 1px solid var(--border); overflow-x: auto; }

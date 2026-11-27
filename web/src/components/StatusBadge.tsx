@@ -12,6 +12,7 @@ const LABELS: Record<Status, string> = {
   DNS_MANUAL_REQUIRED: "DNS manual",
   COMPLETED_NO_DNS: "Done, DNS untouched",
   FAILED: "Failed",
+  CLOSED_FAILED: "Closed as failed",
 };
 
 export const statusLabel = (s: Status) => LABELS[s] ?? s;

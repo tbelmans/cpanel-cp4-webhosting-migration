@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -82,33 +83,52 @@ func (h Host) RunInput(ctx context.Context, remoteCmd string, r io.Reader) (stri
 func Pipe(ctx context.Context, src Host, srcCmd string, dst Host, dstCmd string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	from := src.command(ctx, srcCmd)
-	to := dst.command(ctx, dstCmd)
-	var fromErr, toErr, toOut bytes.Buffer
-	from.Stderr = &fromErr
-	to.Stderr, to.Stdout = &toErr, &toOut
-	pr, err := from.StdoutPipe()
-	if err != nil {
+	srcErr, srcMsg, dstErr, dstMsg, err := pipeCmds(src.command(ctx, srcCmd), dst.command(ctx, dstCmd))
+	switch {
+	case err != nil:
 		return err
-	}
-	to.Stdin = pr
-	if err := to.Start(); err != nil {
-		return err
-	}
-	if err := from.Start(); err != nil {
-		cancel()
-		_ = to.Wait()
-		return err
-	}
-	srcErr := from.Wait()
-	dstErr := to.Wait()
-	if srcErr != nil {
-		return fmt.Errorf("source %s: %w: %s", src, srcErr, tail(fromErr.String(), 2000))
-	}
-	if dstErr != nil {
-		return fmt.Errorf("target %s: %w: %s %s", dst, dstErr, tail(toErr.String(), 2000), tail(toOut.String(), 500))
+	case dstErr != nil && srcErr != nil:
+		// Usually the target failed first and the source then lost its
+		// reader: the target's message is the cause.
+		return fmt.Errorf("target %s: %w: %s (source %s: %v: %s)", dst, dstErr, dstMsg, src, srcErr, srcMsg)
+	case dstErr != nil:
+		return fmt.Errorf("target %s: %w: %s", dst, dstErr, dstMsg)
+	case srcErr != nil:
+		return fmt.Errorf("source %s: %w: %s", src, srcErr, srcMsg)
 	}
 	return nil
+}
+
+// pipeCmds runs from with its stdout connected to to's stdin and waits for
+// both. The pipe is handed to the two processes and closed here: when the
+// reader exits early (a failed import), the writer gets a broken pipe and
+// stops, instead of waiting forever on a pipe this process still holds
+// open. It returns each side's exit error and the end of its stderr.
+func pipeCmds(from, to *exec.Cmd) (fromErr error, fromMsg string, toErr error, toMsg string, err error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, "", nil, "", err
+	}
+	var fromStderr, toStderr, toOut bytes.Buffer
+	from.Stdout, from.Stderr = w, &fromStderr
+	to.Stdin, to.Stdout, to.Stderr = r, &toOut, &toStderr
+	if err := to.Start(); err != nil {
+		r.Close()
+		w.Close()
+		return nil, "", nil, "", err
+	}
+	r.Close()
+	if err := from.Start(); err != nil {
+		w.Close() // the reader sees the end of its input and exits
+		_ = to.Wait()
+		return nil, "", nil, "", err
+	}
+	w.Close()
+	toDone := make(chan error, 1)
+	go func() { toDone <- to.Wait() }()
+	fromErr = from.Wait()
+	toErr = <-toDone
+	return fromErr, tail(fromStderr.String(), 2000), toErr, strings.TrimSpace(tail(toStderr.String(), 2000) + " " + tail(toOut.String(), 500)), nil
 }
 
 // Rsync copies src to dst, where either side is "host:path" built with

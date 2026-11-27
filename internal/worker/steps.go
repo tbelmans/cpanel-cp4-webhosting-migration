@@ -565,8 +565,12 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		if _, err := dst.RunInput(ctx, "umask 077 && cat > "+cnfPath, strings.NewReader(cnf)); err != nil {
 			return fail(store.CodeData, "write client config: %v", err)
 		}
+		// --defaults-file, not --defaults-extra-file: the client then reads
+		// only this file. The home that was just copied may hold the
+		// customer's ~/.my.cnf with the cPanel user and password, which is
+		// read last and would win ("Access denied for user '<cpanel user>'").
 		err := remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst,
-			"mysql --defaults-extra-file="+cnfPath+" "+remote.Quote(d.Name))
+			"mysql --defaults-file="+cnfPath+" "+remote.Quote(d.Name))
 		_, _ = dst.Run(context.Background(), "rm -f "+cnfPath)
 		if err != nil {
 			return fail(store.CodeData, "database %s: %v", d.Source, err)
@@ -663,12 +667,20 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	if job.TargetServerIP == "" {
 		return fail(store.CodeVerifyHTTP, "no target server IP; retry from PROVISION")
 	}
+	start := time.Now()
 	demoHost := ""
 	if u, err := url.Parse(job.CP4DemoURL); err == nil {
 		demoHost = u.Hostname()
 	}
+	// A domain that is served somewhere else says nothing about the copy:
+	// the cPanel server itself is then asked for the site.
+	sourceIP := ""
+	if where, away := w.elsewhere(ctx, job, job.Domain); away {
+		sourceIP = job.Target.SourceIP
+		lg.Info("%s points at %s, not at the cPanel server (%s): the copy is compared with the cPanel server itself", job.Domain, strings.Join(where, ", "), sourceIP)
+	}
 	res, err := verify.Compare(ctx, verify.Options{
-		Domain: job.Domain, TargetIP: job.TargetServerIP, DemoHost: demoHost,
+		Domain: job.Domain, TargetIP: job.TargetServerIP, SourceIP: sourceIP, DemoHost: demoHost,
 		Threshold: w.cfg.Migration.VerifyThreshold, Timeout: w.cfg.VerifyTimeout(),
 		Pages: max(w.cfg.Migration.VerifyPages, 0), Assets: max(w.cfg.Migration.VerifyAssets, 0),
 	})
@@ -680,6 +692,9 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		job.FailedStep, job.ErrorCode, job.ErrorMessage = store.StepVerify, store.CodeVerifyHTTP, err.Error()
 		job.VerificationNotes = err.Error()
 		lg.Error("verification could not fetch the site: %v", err)
+		if strings.HasPrefix(err.Error(), "target") {
+			w.addDiagnosis(ctx, job, start, []string{err.Error()}, lg)
+		}
 		return errStop
 	}
 	score := res.Score
@@ -704,7 +719,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	if res.EmptySite {
 		job.VerificationNotes = "no website on the old server (empty directory listing); CP4 answers 403"
 	} else {
-		vis = w.verifyVisual(ctx, job, res, lg)
+		vis = w.verifyVisual(ctx, job, res, sourceIP, lg)
 	}
 	extra := w.verifyOtherSites(ctx, job, lg)
 	if (vis != nil && !vis.Passed) || len(extra) > 0 {
@@ -731,6 +746,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 		}
 		job.ErrorMessage = job.VerificationNotes
 		lg.Warn("verification failed, DNS left alone: %s", job.VerificationNotes)
+		w.addDiagnosis(ctx, job, start, strings.Split(job.VerificationNotes, "; "), lg)
 		return errStop
 	}
 	// Verified: the staging copy is no longer needed.
@@ -741,7 +757,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 // verifyVisual renders the homepage and the first compared pages on both
 // servers in headless Chrome and compares the screenshots. nil when the
 // check is off or cannot run (no Chrome): that is logged, not a failure.
-func (w *Worker) verifyVisual(ctx context.Context, job *store.Job, res *verify.Result, lg *jobLog) *verify.VisualResult {
+func (w *Worker) verifyVisual(ctx context.Context, job *store.Job, res *verify.Result, sourceIP string, lg *jobLog) *verify.VisualResult {
 	n := w.cfg.Migration.VerifyVisualPages
 	if n < 0 {
 		return nil
@@ -761,7 +777,7 @@ func (w *Worker) verifyVisual(ctx context.Context, job *store.Job, res *verify.R
 		}
 	}
 	vis, err := verify.Visual(ctx, verify.VisualOptions{
-		Chrome: chrome, Domain: job.Domain, TargetIP: job.TargetServerIP,
+		Chrome: chrome, Domain: job.Domain, TargetIP: job.TargetServerIP, SourceIP: sourceIP,
 		Threshold: w.cfg.Migration.VerifyVisualThreshold, Dir: w.cfg.ScreensDir(job.ID),
 	}, paths)
 	if err != nil {
@@ -876,6 +892,16 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 	if err != nil {
 		return err
 	}
+	if where, all := w.allElsewhere(ctx, job, lg); all {
+		now := time.Now()
+		job.Status = store.CompletedNoDNS
+		job.CompletedAt = &now
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		note := fmt.Sprintf("%s points at %s, not at the cPanel server (%s): the website is hosted elsewhere, so DNS is left alone", job.Domain, strings.Join(where, ", "), job.Target.SourceIP)
+		job.Target.Report.AddFollowUp(note)
+		lg.Info("%s; migration complete", note)
+		return nil
+	}
 	if ns.IsXenius && ns.Partial {
 		lg.Info("not all nameservers are Xenius', but enough (%d needed): DNS is updated in CP4", w.cfg.Migration.XeniusNSMin)
 	}
@@ -905,10 +931,15 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 // main domain (an error stops the job), then the other domains whose zone
 // is in CP4 on Xenius nameservers (a problem there is a follow-up).
 func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error {
-	if err := w.cutoverDomain(ctx, job, job.Domain, true, lg); err != nil {
+	t := &job.Target
+	if where, away := w.elsewhere(ctx, job, job.Domain); away {
+		// Only reached when another domain of the account is still on the
+		// cPanel server; this one is not ours to switch.
+		lg.Info("%s points at %s, not at the cPanel server: its DNS is left alone", job.Domain, strings.Join(where, ", "))
+		t.Report.AddFollowUp(fmt.Sprintf("DNS of %s left alone: it points at %s, not at the cPanel server", job.Domain, strings.Join(where, ", ")))
+	} else if err := w.cutoverDomain(ctx, job, job.Domain, true, lg); err != nil {
 		return err
 	}
-	t := &job.Target
 	// The nameservers each switched domain is delegated to: those are asked
 	// whether the new records are out.
 	nsOf := map[string][]string{job.Domain: job.Nameservers}
@@ -929,6 +960,11 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 			if !ns.IsXenius {
 				lg.Info("%s is on other nameservers (%s): the customer has to point it at %s", d, strings.Join(ns.Nameservers, ", "), job.TargetServerIP)
 				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s is not with Xenius (%s): point %s at %s", d, strings.Join(ns.Nameservers, ", "), strings.Join(w.hostnames(job, []string{d}), " and "), job.TargetServerIP))
+				continue
+			}
+			if where, away := w.elsewhere(ctx, job, d); away {
+				lg.Info("%s points at %s, not at the cPanel server: its DNS is left alone", d, strings.Join(where, ", "))
+				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s left alone: it points at %s, not at the cPanel server", d, strings.Join(where, ", ")))
 				continue
 			}
 			nsOf[d] = ns.Nameservers
@@ -1334,6 +1370,21 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 	return nil
 }
 
+// sameContent reports whether a record already holds content. Addresses are
+// compared as addresses: CP4 gives a server's IPv6 in full and may store
+// the record short, and a record CP4 made for a URL ("handle DNS") cannot
+// be updated at all, so one that is right must not be written again.
+func sameContent(typ, have, want string) bool {
+	if typ == "A" || typ == "AAAA" {
+		a, errA := netip.ParseAddr(strings.TrimSpace(have))
+		b, errB := netip.ParseAddr(strings.TrimSpace(want))
+		if errA == nil && errB == nil {
+			return a.Unmap() == b.Unmap()
+		}
+	}
+	return have == want
+}
+
 // setRecords makes name have exactly one record of type typ, with content.
 func (w *Worker) setRecords(ctx context.Context, zoneID int, records []cp4.Record, name, typ, content string, ttl int, lg *jobLog) error {
 	var existing []cp4.Record
@@ -1350,7 +1401,7 @@ func (w *Worker) setRecords(ctx context.Context, zoneID int, records []cp4.Recor
 		return nil
 	}
 	first := existing[0]
-	if first.Content != content {
+	if !sameContent(typ, first.Content, content) {
 		first.Content = content
 		if err := w.cp4.UpdateRecord(ctx, zoneID, first); err != nil {
 			return fmt.Errorf("update %s %s: %w", typ, orAt(name), err)

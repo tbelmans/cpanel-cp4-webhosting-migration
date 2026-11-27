@@ -6,6 +6,9 @@ import type { Job, RetryStep, Status } from "../types";
 export const BUSY: Status[] = ["QUEUED", "PROVISIONING", "MIGRATING_DATA", "VERIFYING"];
 import { useToast } from "./Toasts";
 
+/** What an operator may finish as failed: not busy, and not live on CP4. */
+export const CLOSABLE: Status[] = ["PENDING", "FAILED", "VERIFICATION_FAILED", "VERIFIED", "DNS_MANUAL_REQUIRED"];
+
 /** Migrated jobs that wait on DNS. */
 const DNS_WAITING: Status[] = ["VERIFIED", "COMPLETED_NO_DNS", "DNS_MANUAL_REQUIRED"];
 
@@ -31,6 +34,28 @@ export function useJobActions() {
   const approve = useMutation({
     mutationFn: (id: number) => api.approve(id),
     onSuccess: (r) => done(`${r.job.domain}: verification approved`)(),
+    onError: fail,
+  });
+  const close = useMutation({
+    mutationFn: (v: { id: number; reason: string }) => api.close(v.id, v.reason),
+    onSuccess: (r) => done(`${r.job.domain}: closed as failed`)(),
+    onError: fail,
+  });
+  /** Asks for the reason, then closes the job as failed. */
+  const confirmClose = (j: Job) => {
+    const reason = prompt(
+      `Finish ${j.domain} and mark it as failed?\n\nIt will not be retried, also not by “Retry failed”. Nothing in CP4, on the servers or in DNS changes.\n\nReason (for example: domain not registered):`,
+    );
+    if (reason === null) return;
+    if (!reason.trim()) {
+      toast("error", "A reason is needed to close a job as failed");
+      return;
+    }
+    close.mutate({ id: j.id, reason: reason.trim() });
+  };
+  const reopen = useMutation({
+    mutationFn: (id: number) => api.reopen(id),
+    onSuccess: (r) => done(`${r.job.domain}: reopened as failed`)(),
     onError: fail,
   });
   const dnsDone = useMutation({
@@ -79,5 +104,5 @@ export function useJobActions() {
     }
   };
 
-  return { retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns };
+  return { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns };
 }

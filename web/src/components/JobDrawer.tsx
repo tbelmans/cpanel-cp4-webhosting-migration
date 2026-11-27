@@ -7,7 +7,7 @@ import { SiteLinks } from "./SiteLinks";
 import { DnsEmailDialog, canMailDns, canMailMigrated } from "./DnsEmailDialog";
 import { StatusBadge } from "./StatusBadge";
 import { ClientCell, DiffPre } from "./Views";
-import { BUSY, canUpdateDns, useJobActions } from "./actions";
+import { BUSY, CLOSABLE, canUpdateDns, useJobActions } from "./actions";
 import { Screenshots } from "./Screenshots";
 import { AccountReportView } from "./AccountReport";
 
@@ -58,7 +58,7 @@ export function JobDrawer({ id, config, onClose }: { id: number; config: Config 
 }
 
 function Detail({ job, config }: { job: Job; config: Config | undefined }) {
-  const { retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
+  const { close, confirmClose, reopen, retry, approve, dnsDone, remove, skipDns, copyInstructions, updateDns, confirmUpdateDns } = useJobActions();
   const [mailing, setMailing] = useState(false);
   const [mailingDone, setMailingDone] = useState(false);
   const score = fmtScore(job.diffScore);
@@ -207,6 +207,21 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
             </button>
           </>
         )}
+        {!job.removedAt && CLOSABLE.includes(job.status) && (
+          <button
+            className="danger"
+            title="For an account that cannot be finished (domain not registered, …). It is not retried any more."
+            onClick={() => confirmClose(job)}
+            disabled={close.isPending}
+          >
+            Finish and mark as failed
+          </button>
+        )}
+        {!job.removedAt && job.status === "CLOSED_FAILED" && (
+          <button title="Makes it an ordinary failed job again, which can be retried" onClick={() => reopen.mutate(job.id)} disabled={reopen.isPending}>
+            Reopen
+          </button>
+        )}
         {job.removedAt ? (
           <button onClick={() => remove.mutate({ ids: [job.id], removed: false, label: job.domain })} disabled={remove.isPending}>
             Restore to list
@@ -230,7 +245,7 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
       <AccountReportView job={job} />
       {(job.errorCode || job.errorMessage) && (
         <section>
-          <h3>Error {job.failedStep && <span className="muted">in {job.failedStep}</span>}</h3>
+          <h3>{job.status === "CLOSED_FAILED" ? "Closed as failed" : "Error"} {job.failedStep && <span className="muted">in {job.failedStep}</span>}</h3>
           {job.errorCode && <code className="code">{job.errorCode}</code>}
           {job.errorMessage && <pre className="trace">{job.errorMessage}</pre>}
         </section>

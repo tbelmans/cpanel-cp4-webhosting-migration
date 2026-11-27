@@ -66,6 +66,15 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
     onError: (e: Error) => toast("error", e.message),
   });
 
+  const retryFailed = useMutation({
+    mutationFn: (server: string) => api.retryFailed(server),
+    onSuccess: (r) => {
+      toast("ok", `${r.queued} failed job(s) queued again${r.skipped ? `, ${r.skipped} skipped` : ""}`);
+      qc.invalidateQueries();
+    },
+    onError: (e: Error) => toast("error", e.message),
+  });
+
   const columns: Column[] = [
     {
       key: "domain",
@@ -202,6 +211,8 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
                 <dd>{s.migrated}</dd>
                 <dt>Errors</dt>
                 <dd className={s.errors ? "score-bad" : ""}>{s.errors}</dd>
+                <dt>Closed as failed</dt>
+                <dd>{s.closed ?? 0}</dd>
                 <dt>No CP4 org</dt>
                 <dd className={s.missingOrg ? "warn-text" : ""}>{s.missingOrg}</dd>
               </dl>
@@ -234,6 +245,16 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
               >
                 Clear selection
               </button>
+              <button
+                disabled={retryFailed.isPending || !current.failed}
+                onClick={() => {
+                  if (confirm(`Retry all ${current.failed} failed job(s) on ${label(current.server)}? Each continues from the step it failed in.`))
+                    retryFailed.mutate(key(current.server));
+                }}
+                title="Queues every FAILED job on this server again, from the step it failed in. Jobs without a CP4 organisation failed verifications and jobs closed as failed are left alone."
+              >
+                Retry failed ({current.failed ?? 0})
+              </button>
             </div>
           </div>
           <div className="filters">
@@ -244,9 +265,9 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
                   {v === "all" ? "All" : v === "selected" ? "Selected" : v === "unselected" ? "Not selected" : `Removed (${current.removed})`}
                 </button>
               ))}
-              <label className="toggle filters-toggle" title="Leave out accounts that are live on CP4 (DNS updated or left alone)">
+              <label className="toggle filters-toggle" title="Leave out accounts that are live on CP4 (DNS updated or left alone) or closed as failed">
               <input type="checkbox" checked={hideFinished} onChange={(e) => setHideFinished(e.target.checked)} />
-                Hide finished ({current.migrated})
+                Hide finished ({current.migrated + (current.closed ?? 0)})
               </label>
             </div>
           </div>

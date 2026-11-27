@@ -60,7 +60,11 @@ func Send(c Config, m Message) (string, error) {
 	subject := m.Subject
 	rcpt := []string{to.Address}
 	headerTo := to.String()
+	// What callers compare with the address they asked for: the bare
+	// address, not the "<address>" form of the header.
+	sentTo := to.Address
 	if c.RedirectTo != "" {
+		sentTo = c.RedirectTo
 		subject = "[TEST → " + to.Address + "] " + subject
 		rcpt = []string{c.RedirectTo}
 		headerTo = c.RedirectTo
@@ -113,7 +117,7 @@ func Send(c Config, m Message) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("smtp %s: %w", addr, err)
 	}
-	return headerTo, nil
+	return sentTo, nil
 }
 
 func domainOf(addr string) string {

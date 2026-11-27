@@ -45,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/servers", s.servers)
 	mux.HandleFunc("POST /api/jobs/select", s.selectJobs)
 	mux.HandleFunc("POST /api/jobs/remove", s.removeJobs)
+	mux.HandleFunc("POST /api/jobs/retry-failed", s.retryFailed)
 	mux.HandleFunc("GET /api/jobs/{id}/dns-email", s.dnsEmailPreview)
 	mux.HandleFunc("POST /api/jobs/{id}/dns-email", s.dnsEmailSend)
 	mux.HandleFunc("GET /api/jobs/{id}/migrated-email", s.migratedEmailPreview)
@@ -56,6 +57,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/jobs/{id}/screens/{file}", s.screenFile)
 	mux.HandleFunc("POST /api/jobs/{id}/retry", s.retry)
 	mux.HandleFunc("POST /api/jobs/{id}/approve", s.approve)
+	mux.HandleFunc("POST /api/jobs/{id}/close", s.closeJob)
+	mux.HandleFunc("POST /api/jobs/{id}/reopen", s.reopenJob)
 	mux.HandleFunc("POST /api/jobs/{id}/dns-done", s.dnsDone)
 	mux.HandleFunc("POST /api/jobs/{id}/dns-update", s.dnsUpdate)
 	mux.HandleFunc("POST /api/discover", s.discover)
@@ -268,10 +271,7 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 	}
 	step := strings.ToUpper(body.Step)
 	if step == "" {
-		step = job.FailedStep
-		if step == "" || step == store.StepDiscover {
-			step = job.NextStep
-		}
+		step = resumeStep(job)
 	}
 	if !slices.Contains(store.Steps, step) {
 		writeErr(w, http.StatusBadRequest, "step must be one of "+strings.Join(store.Steps, ", "))
@@ -288,6 +288,116 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 		from = append(slices.Clone(retryable), store.DNSUpdated)
 	}
 	s.transition(w, id, from, store.Queued, step, "retry from "+step+" requested")
+}
+
+// resumeStep is where a retry without a chosen step continues: the step
+// that failed, or the one the job was about to do.
+func resumeStep(job *store.Job) string {
+	if job.FailedStep == "" || job.FailedStep == store.StepDiscover {
+		return job.NextStep
+	}
+	return job.FailedStep
+}
+
+// retryFailed sends every FAILED job of one server back to the queue, each
+// from the step it failed in. Jobs without a CP4 organisation stay: a retry
+// cannot get past that.
+func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Server string `json:"server"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if body.Server == "" {
+		writeErr(w, http.StatusBadRequest, "give a server")
+		return
+	}
+	jobs, _, err := s.st.List(store.Filter{Statuses: []string{store.Failed}, Server: body.Server, Limit: 1000})
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	queued, skipped := 0, 0
+	for _, job := range jobs {
+		step := resumeStep(job)
+		if job.ErrorCode == store.CodeMissingOrg || !slices.Contains(store.Steps, step) {
+			skipped++
+			continue
+		}
+		ok, err := s.st.Transition(job.ID, []string{store.Failed}, store.Queued, step)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		if !ok {
+			// Changed since it was listed.
+			skipped++
+			continue
+		}
+		_ = s.st.AddEvent(job.ID, "info", "OPERATOR", "retry from "+step+" requested (all failed jobs on this server)")
+		queued++
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"queued": queued, "skipped": skipped})
+}
+
+// closeJob ends a job that cannot be finished as CLOSED_FAILED, with the
+// operator's reason. No retry takes such a job, neither the job's own nor
+// "Retry failed"; reopenJob makes it an ordinary failed job again.
+func (s *Server) closeJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" || len(reason) > 500 {
+		writeErr(w, http.StatusBadRequest, "give a reason (at most 500 characters)")
+		return
+	}
+	changed, err := s.st.Close(id, reason)
+	s.closed(w, id, changed, err, "one of "+strings.Join(store.Closable, ", "), "closed as failed by an operator: "+reason)
+}
+
+func (s *Server) reopenJob(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if err := decode(r, &struct{}{}); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	changed, err := s.st.Reopen(id)
+	s.closed(w, id, changed, err, store.ClosedFailed, "reopened by an operator")
+}
+
+// closed answers a close or reopen: the job, or why it did not change.
+func (s *Server) closed(w http.ResponseWriter, id int, changed bool, err error, needs, note string) {
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	job, err := s.st.Get(id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if !changed {
+		writeErr(w, http.StatusConflict, "job is "+job.Status+"; this action needs "+needs)
+		return
+	}
+	_ = s.st.AddEvent(id, "info", "OPERATOR", note)
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }
 
 func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
@@ -446,7 +556,7 @@ func (s *Server) servers(w http.ResponseWriter, r *http.Request) {
 		out = append(out, map[string]any{
 			"server": v.Server, "configured": configured, "total": v.Total, "selected": v.Selected,
 			"pending": v.Pending, "selectedPending": v.SelectedPending, "inProgress": v.InProgress,
-			"migrated": v.Migrated, "waiting": v.Waiting, "errors": v.Errors, "missingOrg": v.MissingOrg,
+			"migrated": v.Migrated, "waiting": v.Waiting, "errors": v.Errors, "failed": v.Failed, "missingOrg": v.MissingOrg, "closed": v.Closed,
 			"removed": v.Removed,
 		})
 	}

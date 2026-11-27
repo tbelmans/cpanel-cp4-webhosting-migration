@@ -29,6 +29,7 @@ type VisualOptions struct {
 	Chrome    string // Chrome/Chromium binary
 	Domain    string
 	TargetIP  string
+	SourceIP  string  // when set, the source side is rendered from this server (the cPanel server) instead of where DNS points
 	Threshold float64 // e.g. 0.90: the share of the screen that must look the same
 	Dir       string  // screenshots and manifest.json go here (emptied first)
 	Width     int     // viewport, default 1280
@@ -203,6 +204,16 @@ func (o VisualOptions) shootRetry(ctx context.Context, pth string, pin bool) (im
 
 var reLoadFailed = regexp.MustCompile(`Page load failed: (\S+)`)
 
+// pinIP is the server a screenshot is taken from: the CP4 server for the
+// target side, the cPanel server for the source side when SourceIP is set,
+// and "" for the site as DNS gives it.
+func (o VisualOptions) pinIP(target bool) string {
+	if target {
+		return o.TargetIP
+	}
+	return o.SourceIP
+}
+
 // shoot renders http://domain/path (the site's own redirects to https or
 // www are followed) and returns the screenshot. With pin, the domain and
 // www.domain resolve to the CP4 server.
@@ -223,9 +234,9 @@ func (o VisualOptions) shoot(ctx context.Context, pth string, pin bool) (image.I
 		"--user-data-dir=" + filepath.Join(tmp, "profile"),
 		"--screenshot=" + out,
 	}
-	if pin {
+	if ip := o.pinIP(pin); ip != "" {
 		d := strings.TrimPrefix(o.Domain, "www.")
-		args = append(args, fmt.Sprintf("--host-resolver-rules=MAP %s %s,MAP www.%s %s", d, o.TargetIP, d, o.TargetIP))
+		args = append(args, fmt.Sprintf("--host-resolver-rules=MAP %s %s,MAP www.%s %s", d, ip, d, ip))
 	}
 	args = append(args, "http://"+o.Domain+pth)
 	cctx, cancel := context.WithTimeout(ctx, o.Timeout)
