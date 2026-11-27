@@ -133,10 +133,43 @@ func clean(p string) (string, error) {
 	if p == ".." || strings.HasPrefix(p, "../") {
 		return "", errors.New("the path leaves the account's home")
 	}
-	if p == ".ssh" || strings.HasPrefix(p, ".ssh/") {
-		return "", errors.New("the .ssh folder is off limits")
+	if sensitive(p) {
+		return "", fmt.Errorf("%s is off limits: keys and credential files are not for this tool", p)
 	}
 	return p, nil
+}
+
+// Folders and files that hold keys or logins of the account itself. A
+// repair never needs them, so no tool reads them, also not a search that
+// starts in a folder above them.
+var (
+	sensitiveDirs  = []string{".ssh", ".gnupg", ".htpasswds", ".aws", ".docker"}
+	sensitiveFiles = []string{
+		".my.cnf", ".mylogin.cnf", ".netrc", ".pgpass", ".npmrc", ".git-credentials",
+		".bash_history", ".mysql_history", ".zsh_history", ".htpasswd",
+		".migrate-*.cnf", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*",
+		"*.pem", "*.key", "*.p12", "*.pfx", "*.ppk",
+	}
+)
+
+// sensitive reports whether a path (relative to the home) is, or is inside,
+// one of those.
+func sensitive(p string) bool {
+	parts := strings.Split(p, "/")
+	for _, part := range parts {
+		for _, d := range sensitiveDirs {
+			if part == d {
+				return true
+			}
+		}
+	}
+	base := strings.ToLower(parts[len(parts)-1])
+	for _, pat := range sensitiveFiles {
+		if ok, _ := path.Match(pat, base); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // writable refuses the paths a repair has no business changing.
@@ -349,7 +382,7 @@ func (s *session) tools() []anthropic.BetaTool {
 	}
 	reason := str("One sentence: what this change repairs and why it is needed on CP4.")
 	return append(read,
-		tool{"replace_in_file", "Change part of a file: replace old_text (which must occur exactly once, unless replace_all) by new_text. The original is kept as <file>.pre-ai. Use {{DB_HOST}}, {{DB_NAME}}, {{DB_USER}} and {{DB_PASSWORD}} for the CP4 database; they are filled in on the server.",
+		tool{"replace_in_file", "Change part of a file: replace old_text (which must occur exactly once, unless replace_all) by new_text. The original is kept as <file>.pre-ai. Use {{DB_HOST}}, {{DB_NAME}}, {{DB_USER}} and {{DB_PASSWORD}} for the CP4 database; they are filled in on the server, and only in the config file that already holds the database settings. A ‹secret:N› stays in the file it was read from.",
 			schema([]string{"path", "old_text", "new_text", "reason"}, map[string]any{
 				"path":        str("File, relative to the account's home."),
 				"old_text":    str("The exact text to replace, as read_file showed it (without the line numbers)."),
@@ -357,7 +390,7 @@ func (s *session) tools() []anthropic.BetaTool {
 				"replace_all": map[string]any{"type": "boolean", "description": "Replace every occurrence."},
 				"reason":      reason,
 			}), s.replaceInFile},
-		tool{"write_file", "Create a file, or replace a whole file. Prefer replace_in_file for a file that exists.",
+		tool{"write_file", "Create a file, or replace a whole file. Prefer replace_in_file for a file that exists. A new file cannot hold passwords, keys or the database login.",
 			schema([]string{"path", "content", "reason"}, map[string]any{
 				"path": str("File, relative to the account's home."), "content": str("The whole new content."), "reason": reason,
 			}), s.writeFile},
@@ -463,7 +496,14 @@ func (s *session) search(ctx context.Context, input json.RawMessage) (string, er
 		if err != nil {
 			return "", err
 		}
-		b.WriteString(out)
+		// The server leaves key and credential files out of the search
+		// already; a match in one is dropped here as well.
+		for _, line := range strings.SplitAfter(out, "\n") {
+			if file, _, ok := strings.Cut(line, ":"); line == "" || (ok && sensitive(path.Clean(file))) {
+				continue
+			}
+			b.WriteString(line)
+		}
 	}
 	if b.Len() == 0 {
 		return "no match", nil
@@ -609,6 +649,9 @@ func (s *session) replaceInFile(ctx context.Context, input json.RawMessage) (str
 		return "", fmt.Errorf("old_text occurs %d times in %s: give more of the surrounding text, or set replace_all", n, p)
 	}
 	next := strings.ReplaceAll(masked, in.OldText, in.NewText)
+	if err := s.standIns(p, true, before, masked, next); err != nil {
+		return "", err
+	}
 	real, err := s.mask.Unmask(next)
 	if err != nil {
 		return "", err
@@ -617,6 +660,61 @@ func (s *session) replaceInFile(ctx context.Context, input json.RawMessage) (str
 		return "", errors.New("that changes nothing in the file")
 	}
 	return s.apply(ctx, p, real, in.Reason, true, before)
+}
+
+// Files a web server hands out as they are. A database login is never
+// written into one.
+var staticTypes = []string{".txt", ".html", ".htm", ".js", ".css", ".svg", ".md", ".csv", ".log", ".htaccess"}
+
+// standIns decides whether the stand-ins in text the model wants written to
+// file p may be turned back into real values there. What a site's files and
+// logs say reaches the model, and could tell it to copy a password to where
+// a visitor can fetch it; so a real value only ever goes back where it
+// already was:
+//   - a new file gets none;
+//   - a ‹secret:N› only into the file it was read from;
+//   - the CP4 database login only into a file that already names one of the
+//     account's databases, and never into a file served as it is.
+//
+// next and maskedBefore are in masked form; before is the file as it is.
+func (s *session) standIns(p string, existed bool, before, maskedBefore, next string) error {
+	tokens := reSecretToken.FindAllString(next, -1)
+	placeholders := rePlaceholder.FindAllString(next, -1)
+	if len(tokens)+len(placeholders) == 0 {
+		return nil
+	}
+	if !existed {
+		return errors.New("a file this tool creates cannot hold passwords, keys or the database login: those stay in the files they are in")
+	}
+	for _, t := range tokens {
+		if !strings.Contains(maskedBefore, t) {
+			return fmt.Errorf("%s was read from another file: a secret stays in the file it came from", t)
+		}
+	}
+	if len(placeholders) == 0 {
+		return nil
+	}
+	lower := strings.ToLower(p)
+	for _, ext := range staticTypes {
+		if strings.HasSuffix(lower, ext) {
+			return fmt.Errorf("%s is served to visitors as it is: the database login is not written into such a file", p)
+		}
+	}
+	if rePlaceholder.MatchString(maskedBefore) {
+		return nil // it holds the CP4 login already
+	}
+	for _, d := range s.mask.dbs {
+		names := []string{d.Source, d.Name, d.User}
+		if i := strings.IndexByte(d.Source, '_'); i >= 3 {
+			names = append(names, d.Source[:i+1]) // cPanel's prefix of the account's database names and users
+		}
+		for _, n := range names {
+			if n != "" && strings.Contains(before, n) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s does not name a database of this account: the database login is only written into the config file that holds the database settings", p)
 }
 
 func (s *session) writeFile(ctx context.Context, input json.RawMessage) (string, error) {
@@ -642,6 +740,13 @@ func (s *session) writeFile(ctx context.Context, input json.RawMessage) (string,
 	}
 	if !existed && strings.HasSuffix(strings.ToLower(p), ".php") {
 		return "", errors.New("a repair does not add PHP files to a customer's website: change the file that is wrong, or report it")
+	}
+	maskedBefore := ""
+	if existed {
+		maskedBefore = s.mask.Mask(before)
+	}
+	if err := s.standIns(p, existed, before, maskedBefore, in.Content); err != nil {
+		return "", err
 	}
 	real, err := s.mask.Unmask(in.Content)
 	if err != nil {

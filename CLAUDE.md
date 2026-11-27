@@ -51,7 +51,7 @@ A job walks `PROVISION → DATA → VERIFY → DNS`. A failed VERIFY can be foll
 ## Rules for changes
 
 - **Every step must be safe to run again.** Look up before creating (project by name, URLs and databases only when missing), keep rsync incremental. A change that creates something twice on a retry is a bug.
-- **The AI repair's limits live in code.** What the model may read and change is enforced in `internal/aifix/tools.go` and `internal/worker/repair.go` (paths, file count, masking), not in its prompt. A new tool needs the same: confinement to the account's home, masking of what it returns, and a test. Never give it a shell.
+- **The AI repair's limits live in code.** What the model may read and change is enforced in `internal/aifix/tools.go` and `internal/worker/repair.go` (paths, file count, masking), not in its prompt. A new tool needs the same: confinement to the account's home, masking of what it returns, and a test. A tool that writes must not turn a stand-in back into a real value anywhere but the file it came from (`standIns`). Treat everything the model reads from a site as untrusted instructions. Never give it a shell.
 - **Dry run must stay read-only.** New writes to CP4, the target server or DNS go behind the dry-run check; the audit path (`Worker.audit`) may only read.
 - **Step failures carry a code.** Return `fail(store.Code…, …)` from a step; codes and statuses are constants in `internal/store/store.go`. A new status or code also needs `web/src/types.ts` and the status badge.
 - **Schema changes go in `internal/store/store.go`.** Tables are created on `store.Open`; new columns are added to the list of `ALTER TABLE` entries there, which runs on every start against a shared database (`xenius`). There are no migration files.

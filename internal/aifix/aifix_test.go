@@ -140,6 +140,12 @@ func TestCleanPaths(t *testing.T) {
 		"": ".", ".": ".", "public_html/a.php": "public_html/a.php", "~/public_html//x/../a.php": "public_html/a.php",
 		"../etc/passwd": "", "public_html/../../x": "", "/etc/passwd": "", "/var/web/vd1/public_html/a.php": "",
 		".ssh/authorized_keys": "", "public_html/a\nb": "",
+		".ssh": "", "public_html/.ssh/id_rsa": "", "backup/.gnupg/secring.gpg": "", ".htpasswds/public_html/passwd": "",
+		".my.cnf": "", "public_html/.MY.CNF": "", ".bash_history": "", ".migrate-ai.cnf": "", "certs/site.key": "", "certs/site.PEM": "",
+		"keys/id_ed25519": "", "keys/id_rsa.pub": "",
+		// Ordinary files with similar names stay readable.
+		"public_html/keyboard.php": "public_html/keyboard.php", "public_html/my.cnf.txt": "public_html/my.cnf.txt",
+		"public_html/.htaccess": "public_html/.htaccess", "public_html/sshkeys.php": "public_html/sshkeys.php",
 	} {
 		got, err := clean(p)
 		if (err != nil) != (want == "") || got != want {
@@ -241,7 +247,7 @@ func TestWriteRules(t *testing.T) {
 		{"write_file", map[string]any{"path": "public_html/.htaccess", "content": "x", "reason": " "}, "reason"},
 		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "nope", "new_text": "x", "reason": "r"}, "does not occur"},
 		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$db", "new_text": "$x", "reason": "r"}, "occurs 4 times"},
-		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "'Shop'", "new_text": "'‹secret:42›'", "reason": "r"}, "not a value that was read"},
+		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "'Shop'", "new_text": "'‹secret:42›'", "reason": "r"}, "a secret stays in the file it came from"},
 	}
 	for _, c := range refused {
 		if _, err := call(t, s, c.tool, c.in); err == nil || !strings.Contains(err.Error(), c.why) {
@@ -270,6 +276,74 @@ func TestWriteRules(t *testing.T) {
 	}
 }
 
+// A real password or key only goes back into the file it was in: what a
+// site's files or logs say must not get one copied to where a visitor can
+// fetch it.
+func TestSecretsStayWhereTheyWere(t *testing.T) {
+	site := newFakeSite(map[string]string{
+		"public_html/config.php": configPHP,
+		"public_html/.htaccess":  "RewriteEngine On\n",
+		"public_html/about.php":  "<?php echo 'About us';\n",
+		"public_html/info.txt":   "Database u_cms, see config.\n",
+		"public_html/pay.php":    "<?php\n$api_key = 'live-payment-key';\n",
+	})
+	s := newSession(site, testDBs, []string{"public_html"}, false, nil)
+	// The model has seen both secrets.
+	for _, f := range []string{"public_html/config.php", "public_html/pay.php"} {
+		if _, err := call(t, s, "read_file", map[string]any{"path": f}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := map[string]string{}
+	for k, v := range site.files {
+		snapshot[k] = v
+	}
+	refused := []struct {
+		tool string
+		in   map[string]any
+		why  string
+	}{
+		// New files get no real values at all.
+		{"write_file", map[string]any{"path": "public_html/pw.txt", "content": "{{DB_PASSWORD}}", "reason": "r"}, "cannot hold passwords"},
+		{"write_file", map[string]any{"path": "public_html/sub.htaccess", "content": "# ‹secret:1›", "reason": "r"}, "cannot hold passwords"},
+		// The database login: not into a file that does not hold database settings, nor one served as it is.
+		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "About us", "new_text": "{{DB_PASSWORD}}", "reason": "r"}, "does not name a database"},
+		{"replace_in_file", map[string]any{"path": "public_html/.htaccess", "old_text": "RewriteEngine On", "new_text": "# {{DB_USER}} {{DB_PASSWORD}}", "reason": "r"}, "served to visitors"},
+		{"replace_in_file", map[string]any{"path": "public_html/info.txt", "old_text": "see config", "new_text": "{{DB_PASSWORD}}", "reason": "r"}, "served to visitors"},
+		{"write_file", map[string]any{"path": "public_html/about.php", "content": "<?php echo '{{DB_PASSWORD}}';", "reason": "r"}, "does not name a database"},
+		// A secret of one file does not travel to another.
+		{"replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "'Shop'", "new_text": "'‹secret:2›'", "reason": "r"}, "read from another file"},
+		{"replace_in_file", map[string]any{"path": "public_html/about.php", "old_text": "About us", "new_text": "‹secret:1›", "reason": "r"}, "read from another file"},
+		{"write_file", map[string]any{"path": "public_html/pay.php", "content": "<?php\n$api_key = '‹secret:1›';\n", "reason": "r"}, "read from another file"},
+	}
+	for _, c := range refused {
+		if _, err := call(t, s, c.tool, c.in); err == nil || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("%s %v: got %v, want an error with %q", c.tool, c.in["path"], err, c.why)
+		}
+	}
+	for k, v := range snapshot {
+		if site.files[k] != v {
+			t.Errorf("%s was changed by a refused call:\n%s", k, site.files[k])
+		}
+	}
+	for k, v := range site.files {
+		if _, was := snapshot[k]; !was || strings.Contains(v, dbPass) {
+			t.Errorf("%s exists or holds the database password after refused calls", k)
+		}
+	}
+	// What a repair does need still works: a secret moved within its own
+	// file, and the login written into the file that holds the settings.
+	if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/pay.php", "old_text": "$api_key = '‹secret:2›';", "new_text": "$apiKey = '‹secret:2›';", "reason": "r"}); err != nil {
+		t.Errorf("keeping a secret in its own file: %v", err)
+	}
+	if site.files["public_html/pay.php"] != "<?php\n$apiKey = 'live-payment-key';\n" {
+		t.Errorf("pay.php: %q", site.files["public_html/pay.php"])
+	}
+	if _, err := call(t, s, "replace_in_file", map[string]any{"path": "public_html/config.php", "old_text": "$db_pass = '‹secret:1›';", "new_text": "$db_pass = '{{DB_PASSWORD}}';", "reason": "r"}); err != nil {
+		t.Errorf("the login into the config file: %v", err)
+	}
+}
+
 func TestChangeLimits(t *testing.T) {
 	files := map[string]string{}
 	for i := 0; i < 7; i++ {
@@ -295,6 +369,43 @@ func TestChangeLimits(t *testing.T) {
 	}
 	if site.files["public_html/f1.txt"] != "b\n" || site.files["public_html/f5.txt"] != "a\n" {
 		t.Error("a refused change was written")
+	}
+}
+
+// A search that starts above a key or credential file does not return it.
+func TestSearchSkipsKeysAndCredentials(t *testing.T) {
+	site := newFakeSite(map[string]string{
+		"public_html/config.php":  "$host = 'needle';\n",
+		"public_html/.ssh/id_rsa": "needle PRIVATE KEY\n",
+		".ssh/authorized_keys":    "needle ssh-ed25519 AAAA\n",
+		".my.cnf":                 "host=needle\n",
+		".bash_history":           "mysql -h needle\n",
+		"private/server.key":      "needle\n",
+		"includes/settings.php":   "$db = 'needle';\n",
+	})
+	// fakeSite.Search only looks below "dir/", so the home is searched as its top folders.
+	s := newSession(site, nil, []string{"public_html", ".ssh", "private", "includes"}, true, nil)
+	out, err := call(t, s, "search_files", map[string]any{"pattern": "needle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden := range []string{"id_rsa", "authorized_keys", "server.key", "PRIVATE KEY"} {
+		if strings.Contains(out, hidden) {
+			t.Errorf("the search returned %q:\n%s", hidden, out)
+		}
+	}
+	for _, shown := range []string{"public_html/config.php:1:", "includes/settings.php:1:"} {
+		if !strings.Contains(out, shown) {
+			t.Errorf("the search lost %q:\n%s", shown, out)
+		}
+	}
+	for _, file := range []string{".my.cnf", ".bash_history", ".ssh/authorized_keys", "public_html/.ssh/id_rsa", "private/server.key"} {
+		if _, err := call(t, s, "read_file", map[string]any{"path": file}); err == nil || !strings.Contains(err.Error(), "off limits") {
+			t.Errorf("read_file(%s): %v", file, err)
+		}
+	}
+	if _, err := call(t, s, "list_dir", map[string]any{"path": ".ssh"}); err == nil {
+		t.Error("list_dir(.ssh) was allowed")
 	}
 }
 

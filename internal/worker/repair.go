@@ -357,7 +357,13 @@ func (s *repairSite) Search(ctx context.Context, pattern, dir, name string) (str
 	if name != "" {
 		include = " --include=" + remote.Quote(name)
 	}
+	// Key and credential files are never searched (aifix refuses to read
+	// them too, and drops them from the result once more).
 	out, err := s.host.Run(ctx, s.at(dir)+`cd "$p" && { grep -rnIE --max-count=20 --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=cache `+
+		`--exclude-dir=.ssh --exclude-dir=.gnupg --exclude-dir=.htpasswds --exclude-dir=.aws --exclude-dir=.docker `+
+		`--exclude='.my.cnf' --exclude='.mylogin.cnf' --exclude='.netrc' --exclude='.pgpass' --exclude='.npmrc' --exclude='.git-credentials' `+
+		`--exclude='.*_history' --exclude='.htpasswd' --exclude='.migrate-*.cnf' --exclude='id_rsa*' --exclude='id_dsa*' --exclude='id_ecdsa*' --exclude='id_ed25519*' `+
+		`--exclude='*.pem' --exclude='*.key' --exclude='*.p12' --exclude='*.pfx' --exclude='*.ppk' `+
 		`--exclude='*.pre-ai' --exclude='*.pre-migration' --exclude='*.min.js' --exclude='*.map'`+include+` -e `+remote.Quote(pattern)+
 		` . 2>/dev/null | cut -c1-300 | head -n 200; true; }`)
 	if err != nil {

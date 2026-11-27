@@ -93,6 +93,15 @@ func TestRepairSiteCommands(t *testing.T) {
 	if err != nil || !strings.Contains(out, "public_html/config.php:2:$host = 'localhost';") || !strings.Contains(out, "public_html/inc/it's.php:1:") {
 		t.Errorf("Search: %v\n%s", err, out)
 	}
+	// A search from the home does not look inside key and credential files.
+	must(os.MkdirAll(filepath.Join(home, ".ssh"), 0o700))
+	must(os.WriteFile(filepath.Join(home, ".ssh", "authorized_keys"), []byte("ssh-ed25519 AAAA localhost\n"), 0o600))
+	must(os.WriteFile(filepath.Join(home, ".my.cnf"), []byte("host=localhost\n"), 0o600))
+	must(os.WriteFile(filepath.Join(home, "public_html", "site.key"), []byte("localhost\n"), 0o600))
+	out, err = s.Search(ctx, "localhost", ".", "")
+	if err != nil || !strings.Contains(out, "public_html/config.php:2:") || strings.Contains(out, "authorized_keys") || strings.Contains(out, ".my.cnf") || strings.Contains(out, "site.key") {
+		t.Errorf("Search from the home: %v\n%s", err, out)
+	}
 	if out, _ := s.Search(ctx, "'; echo pwned; '", "public_html", ""); strings.Contains(out, "pwned") {
 		t.Errorf("the pattern was run as a command:\n%s", out)
 	}
