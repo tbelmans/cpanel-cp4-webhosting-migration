@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"time"
 )
@@ -56,11 +57,25 @@ type MailScan struct {
 	Error   string    `json:"error,omitempty"`
 }
 
-// CPanelUsers are the cPanel users of the accounts on a server that are in
-// the job list (removed ones left out).
+// The mail is migrated apart from the website: an account an operator
+// took off the website list can still have mailboxes. Left out of the mail
+// views are accounts no longer active on the legacy platform, and accounts
+// whose hosting package is excluded from the migration (DNS Only).
+const mailSkipped = `('` + ReasonInactive + `', '` + ReasonExcluded + `')`
+
+// mailListed is the condition on migration_jobs for an account whose mail
+// is looked at; jobListed is the same for the alias j.
+const (
+	mailListed = `(removed_at IS NULL OR removed_reason NOT IN ` + mailSkipped + `)`
+	jobListed  = `(j.removed_at IS NULL OR j.removed_reason NOT IN ` + mailSkipped + `)`
+)
+
+// CPanelUsers are the cPanel users of the accounts on a server whose mail
+// is looked at: the job list, and accounts an operator took off it (see
+// mailListed).
 func (s *Store) CPanelUsers(server string) ([]string, error) {
 	rows, err := s.db.Query(`SELECT DISTINCT cpanel_user FROM migration_jobs
-		WHERE removed_at IS NULL AND source_server = ? AND cpanel_user <> '' ORDER BY cpanel_user`, server)
+		WHERE `+mailListed+` AND source_server = ? AND cpanel_user <> '' ORDER BY cpanel_user`, server)
 	if err != nil {
 		return nil, err
 	}
@@ -78,23 +93,20 @@ func (s *Store) CPanelUsers(server string) ([]string, error) {
 
 // ReplaceMailDomains stores a server's scan in place of its previous one.
 func (s *Store) ReplaceMailDomains(server string, rows []MailDomainRow, at time.Time) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-	if _, err := tx.Exec(`DELETE FROM migration_mail_domains WHERE source_server = ?`, server); err != nil {
-		return err
-	}
-	for _, r := range rows {
-		if _, err := tx.Exec(`INSERT INTO migration_mail_domains
-			(source_server, cpanel_user, domain, mailboxes, suspended, unlimited, quota_bytes, used_bytes, mx_here, mx, scanned_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			server, r.CPanelUser, r.Domain, r.Mailboxes, r.Suspended, r.Unlimited, r.QuotaBytes, r.UsedBytes, r.MXHere, clip(r.MX, 255), at); err != nil {
+	return s.replaceRows(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM migration_mail_domains WHERE source_server = ?`, server); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		for _, r := range rows {
+			if _, err := tx.Exec(`INSERT INTO migration_mail_domains
+				(source_server, cpanel_user, domain, mailboxes, suspended, unlimited, quota_bytes, used_bytes, mx_here, mx, scanned_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				server, r.CPanelUser, r.Domain, r.Mailboxes, r.Suspended, r.Unlimited, r.QuotaBytes, r.UsedBytes, r.MXHere, clip(r.MX, 255), at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func clip(s string, n int) string {
@@ -111,7 +123,8 @@ func (s *Store) MailDomains(server string) ([]MailDomainRow, error) {
 	rows, err := s.db.Query(`SELECT m.source_server, m.cpanel_user, m.domain, m.mailboxes, m.suspended, m.unlimited,
 			m.quota_bytes, m.used_bytes, m.mx_here, m.mx, m.scanned_at, COALESCE(j.id, 0), COALESCE(j.domain, ''), COALESCE(j.status, '')
 		FROM migration_mail_domains m
-		LEFT JOIN migration_jobs j ON j.source_server = m.source_server AND j.cpanel_user = m.cpanel_user AND j.removed_at IS NULL
+		LEFT JOIN migration_jobs j ON j.source_server = m.source_server AND j.cpanel_user = m.cpanel_user
+			AND `+jobListed+`
 		WHERE m.source_server = ? ORDER BY m.domain`, server)
 	if err != nil {
 		return nil, err

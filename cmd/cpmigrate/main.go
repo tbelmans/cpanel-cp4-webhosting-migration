@@ -153,6 +153,10 @@ func serve(ctx context.Context, cfg *config.Config, db *sql.DB, st *store.Store,
 		close(done)
 	}()
 	go wk.WatchDNS(ctx)
+	go wk.WatchDisk(ctx)
+	go wk.RunMail(ctx)
+	go wk.RunMailCopy(ctx)
+	go wk.RunMailSchedule(ctx)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

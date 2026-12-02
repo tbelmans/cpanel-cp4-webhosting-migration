@@ -10,7 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Statuses.
@@ -341,7 +344,13 @@ type Event struct {
 // ErrNotFound is returned for a job id that does not exist.
 var ErrNotFound = errors.New("job not found")
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+	// replaceMu lets one scan result at a time replace a server's rows:
+	// two "delete this server's rows, insert the new ones" transactions on
+	// the same table deadlock in InnoDB when they overlap.
+	replaceMu sync.Mutex
+}
 
 // settingsSchema holds settings changed from the dashboard, which win over
 // the config file.
@@ -369,6 +378,48 @@ const mailSchema = `CREATE TABLE IF NOT EXISTS migration_mail_domains (
 	PRIMARY KEY (source_server, cpanel_user, domain)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
+// diskSchema holds what the cPanel servers last reported about the disk
+// quota and use of their accounts (see disk.go).
+const diskSchema = `CREATE TABLE IF NOT EXISTS migration_account_disk (
+	source_server VARCHAR(64)  NOT NULL,
+	cpanel_user   VARCHAR(64)  NOT NULL,
+	quota_bytes   BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	unlimited     TINYINT(1)   NOT NULL DEFAULT 0,
+	used_bytes    BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	scanned_at    DATETIME     NOT NULL,
+	PRIMARY KEY (source_server, cpanel_user)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
+
+// replaceRows runs a "replace this server's rows" transaction, one at a
+// time in this process, and again when the database reports a deadlock all
+// the same (another process writing the table).
+func (s *Store) replaceRows(replace func(tx *sql.Tx) error) error {
+	s.replaceMu.Lock()
+	defer s.replaceMu.Unlock()
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = func() error {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback() //nolint:errcheck // no-op after Commit
+			if err := replace(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err == nil {
+			return nil
+		}
+		var me *mysql.MySQLError
+		if !errors.As(err, &me) || me.Number != 1213 {
+			return err
+		}
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	return err
+}
+
 // Setting returns a stored setting and whether it is set.
 func (s *Store) Setting(name string) (string, bool, error) {
 	var v string
@@ -388,34 +439,54 @@ func (s *Store) SetSetting(name, value string) error {
 
 // Open creates the tables if needed.
 func Open(db *sql.DB) (*Store, error) {
-	for _, s := range []string{schema, eventsSchema, settingsSchema, mailSchema} {
+	for _, s := range []string{schema, eventsSchema, settingsSchema, mailSchema, diskSchema, mailJobsSchema, mailboxesSchema, mailForwardersSchema, mailSSHSchema, mailSwitchSchema} {
 		if _, err := db.Exec(s); err != nil {
 			return nil, fmt.Errorf("create tables: %w", err)
 		}
 	}
 	// Columns added after the first release. MySQL has no ADD COLUMN IF NOT
 	// EXISTS (only MariaDB does), so information_schema is asked first.
-	for _, c := range []struct{ name, ddl string }{
-		{"selected", "ADD COLUMN selected TINYINT(1) NOT NULL DEFAULT 0 AFTER attempts, ADD KEY ix_server (source_server, status)"},
-		{"removed_at", "ADD COLUMN removed_at DATETIME NULL AFTER selected"},
-		{"removed_reason", "ADD COLUMN removed_reason VARCHAR(255) NOT NULL DEFAULT '' AFTER removed_at"},
-		{"skip_dns", "ADD COLUMN skip_dns TINYINT(1) NOT NULL DEFAULT 0 AFTER removed_reason"},
-		{"client_language", "ADD COLUMN client_language VARCHAR(8) NOT NULL DEFAULT '' AFTER skip_dns"},
-		{"dns_email_sent_at", "ADD COLUMN dns_email_sent_at DATETIME NULL AFTER client_language"},
-		{"dns_email_to", "ADD COLUMN dns_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER dns_email_sent_at"},
-		{"dns_ticket_id", "ADD COLUMN dns_ticket_id INT NOT NULL DEFAULT 0 AFTER dns_email_to"},
-		{"dns_ticket_number", "ADD COLUMN dns_ticket_number VARCHAR(32) NOT NULL DEFAULT '' AFTER dns_ticket_id"},
-		{"migrated_email_sent_at", "ADD COLUMN migrated_email_sent_at DATETIME NULL AFTER dns_ticket_number"},
-		{"migrated_email_to", "ADD COLUMN migrated_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER migrated_email_sent_at"},
+	for _, c := range []struct{ table, name, ddl string }{
+		{"migration_jobs", "selected", "ADD COLUMN selected TINYINT(1) NOT NULL DEFAULT 0 AFTER attempts, ADD KEY ix_server (source_server, status)"},
+		{"migration_jobs", "removed_at", "ADD COLUMN removed_at DATETIME NULL AFTER selected"},
+		{"migration_jobs", "removed_reason", "ADD COLUMN removed_reason VARCHAR(255) NOT NULL DEFAULT '' AFTER removed_at"},
+		{"migration_jobs", "skip_dns", "ADD COLUMN skip_dns TINYINT(1) NOT NULL DEFAULT 0 AFTER removed_reason"},
+		{"migration_jobs", "client_language", "ADD COLUMN client_language VARCHAR(8) NOT NULL DEFAULT '' AFTER skip_dns"},
+		{"migration_jobs", "dns_email_sent_at", "ADD COLUMN dns_email_sent_at DATETIME NULL AFTER client_language"},
+		{"migration_jobs", "dns_email_to", "ADD COLUMN dns_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER dns_email_sent_at"},
+		{"migration_jobs", "dns_ticket_id", "ADD COLUMN dns_ticket_id INT NOT NULL DEFAULT 0 AFTER dns_email_to"},
+		{"migration_jobs", "dns_ticket_number", "ADD COLUMN dns_ticket_number VARCHAR(32) NOT NULL DEFAULT '' AFTER dns_ticket_id"},
+		{"migration_jobs", "migrated_email_sent_at", "ADD COLUMN migrated_email_sent_at DATETIME NULL AFTER dns_ticket_number"},
+		{"migration_jobs", "migrated_email_to", "ADD COLUMN migrated_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER migrated_email_sent_at"},
+		// The mail move (see mailmove.go): plan, phase and switch of an
+		// account's mail.
+		{"migration_mail_jobs", "planned_at", "ADD COLUMN planned_at DATETIME NULL"},
+		{"migration_mail_jobs", "phase", "ADD COLUMN phase VARCHAR(16) NOT NULL DEFAULT '', ADD KEY ix_phase (phase)"},
+		{"migration_mail_jobs", "phase_note", "ADD COLUMN phase_note TEXT NULL"},
+		{"migration_mail_jobs", "announced_at", "ADD COLUMN announced_at DATETIME NULL"},
+		{"migration_mail_jobs", "announce_to", "ADD COLUMN announce_to VARCHAR(255) NOT NULL DEFAULT ''"},
+		{"migration_mail_jobs", "last_copy_at", "ADD COLUMN last_copy_at DATETIME NULL"},
+		{"migration_mail_jobs", "switched_at", "ADD COLUMN switched_at DATETIME NULL"},
+		{"migration_mail_jobs", "catchups_done", "ADD COLUMN catchups_done INT NOT NULL DEFAULT 0"},
+		{"migration_mail_jobs", "catchup_note", "ADD COLUMN catchup_note TEXT NULL"},
+		{"migration_mail_jobs", "action_mail_at", "ADD COLUMN action_mail_at DATETIME NULL"},
+		{"migration_mail_jobs", "reminder_at", "ADD COLUMN reminder_at DATETIME NULL"},
+		{"migration_mail_jobs", "moved_mail_at", "ADD COLUMN moved_mail_at DATETIME NULL"},
+		{"migration_mail_jobs", "ticket_id", "ADD COLUMN ticket_id INT NOT NULL DEFAULT 0"},
+		{"migration_mail_jobs", "ticket_number", "ADD COLUMN ticket_number VARCHAR(32) NOT NULL DEFAULT ''"},
+		// An operator's choice of CP4 organisation for the account's mail,
+		// when its mail domains belong to another organisation of the same
+		// customer than the hosting client.
+		{"migration_mail_jobs", "mail_org", "ADD COLUMN mail_org INT NOT NULL DEFAULT 0"},
 	} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns
-			WHERE table_schema = DATABASE() AND table_name = 'migration_jobs' AND column_name = ?`, c.name).Scan(&n); err != nil {
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, c.table, c.name).Scan(&n); err != nil {
 			return nil, err
 		}
 		if n == 0 {
-			if _, err := db.Exec("ALTER TABLE migration_jobs " + c.ddl); err != nil {
-				return nil, fmt.Errorf("add column %s: %w", c.name, err)
+			if _, err := db.Exec("ALTER TABLE " + c.table + " " + c.ddl); err != nil {
+				return nil, fmt.Errorf("add column %s.%s: %w", c.table, c.name, err)
 			}
 		}
 	}

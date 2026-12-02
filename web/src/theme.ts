@@ -1,54 +1,64 @@
 import { createTheme } from "@mui/material/styles";
 
+const display = '"Outfit", "Helvetica Neue", Helvetica, Arial, sans-serif';
+
 /**
- * The Material UI theme of the dashboard. Its colours are the ones in
- * styles.css (--bg, --panel, --accent, …), for light and for dark, so a
- * Material UI page sits next to the older ones without a seam. Like
- * styles.css it follows the system's light or dark setting.
+ * The Material UI theme of the dashboard. It carries the Xenius brand the
+ * way styles.css does (same colours for light and dark, titles in Outfit,
+ * soft rounded cards), so a Material UI page sits next to the older ones
+ * without a seam. Like styles.css it follows the system's light or dark
+ * setting.
  */
 export const theme = createTheme({
   cssVariables: { colorSchemeSelector: "media" },
   colorSchemes: {
     light: {
       palette: {
-        primary: { main: "#2459d6", contrastText: "#ffffff" },
-        success: { main: "#137a3e" },
-        error: { main: "#b42318" },
-        warning: { main: "#9a5b00" },
-        info: { main: "#1d55c2" },
-        background: { default: "#f5f6f8", paper: "#ffffff" },
-        text: { primary: "#1c2330", secondary: "#667085" },
-        divider: "#e2e5ea",
+        primary: { main: "#287870", dark: "#1e625b", contrastText: "#ffffff" },
+        success: { main: "#1d7a4f" },
+        error: { main: "#b3261e" },
+        warning: { main: "#8a6100" },
+        info: { main: "#1a6a85" },
+        background: { default: "#ffffff", paper: "#ffffff" },
+        text: { primary: "#0f2f2b", secondary: "#56706c" },
+        divider: "#dde6e4",
       },
     },
     dark: {
       palette: {
-        primary: { main: "#5b8cff", contrastText: "#0b1020" },
-        success: { main: "#5fd08a" },
-        error: { main: "#ff8a80" },
-        warning: { main: "#f2bb55" },
-        info: { main: "#8fb2ff" },
-        background: { default: "#0f1218", paper: "#171b23" },
-        text: { primary: "#e6e8ec", secondary: "#9099a8" },
-        divider: "#2a303b",
+        primary: { main: "#30caba", dark: "#5cd9cc", contrastText: "#052a27" },
+        success: { main: "#6fdba5" },
+        error: { main: "#ff9d94" },
+        warning: { main: "#f7e788" },
+        info: { main: "#8fd3e8" },
+        background: { default: "#062d2a", paper: "#0a3531" },
+        text: { primary: "#eaf3f1", secondary: "#a4bcb8" },
+        divider: "#17453f",
       },
     },
   },
-  shape: { borderRadius: 8 },
+  shape: { borderRadius: 10 },
   typography: {
-    fontFamily: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+    fontFamily: '"Helvetica Neue", Helvetica, Arial, "Liberation Sans", sans-serif',
     fontSize: 14,
-    button: { textTransform: "none", fontWeight: 600 },
-    h6: { fontSize: 18, fontWeight: 650 },
+    button: { textTransform: "none", fontWeight: 500 },
+    h6: { fontFamily: display, fontSize: 20, fontWeight: 500 },
   },
   components: {
     MuiButton: { defaultProps: { disableElevation: true } },
-    MuiCard: { defaultProps: { variant: "outlined" } },
+    MuiCard: { defaultProps: { variant: "outlined" }, styleOverrides: { root: { borderRadius: 14 } } },
+    MuiPaper: { styleOverrides: { rounded: { borderRadius: 14 } } },
     MuiTableCell: {
       styleOverrides: {
         root: { fontSize: 14 },
-        head: ({ theme }) => ({ fontWeight: 600, color: (theme.vars || theme).palette.text.secondary, fontSize: 13, whiteSpace: "nowrap" }),
-        footer: ({ theme }) => ({ fontWeight: 650, color: (theme.vars || theme).palette.text.primary, fontSize: 14 }),
+        head: ({ theme }) => ({
+          fontWeight: 600,
+          color: (theme.vars || theme).palette.text.secondary,
+          fontSize: 12.5,
+          whiteSpace: "nowrap",
+          backgroundColor: "var(--panel-2)",
+        }),
+        footer: ({ theme }) => ({ fontWeight: 600, color: (theme.vars || theme).palette.text.primary, fontSize: 14 }),
       },
     },
     MuiTooltip: { defaultProps: { arrow: true } },

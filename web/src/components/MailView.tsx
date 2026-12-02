@@ -20,6 +20,8 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import TableSortLabel from "@mui/material/TableSortLabel";
 import TextField from "@mui/material/TextField";
+import ToggleButton from "@mui/material/ToggleButton";
+import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { api } from "../api";
@@ -27,6 +29,7 @@ import type { MailDomain, MailServer } from "../types";
 import { fmtBytes, fmtDate, fmtShortDate } from "../format";
 import { StatusBadge } from "./StatusBadge";
 import { quotaText, useMailScan, useMailServers } from "./mail";
+import { MailAccounts } from "./MailAccounts";
 
 type SortKey = "domain" | "mailboxes" | "quota" | "used";
 
@@ -59,11 +62,12 @@ function ServerCard({ s, selected, onSelect }: { s: MailServer; selected: boolea
       sx={(t) => ({
         borderColor: selected ? (t.vars || t).palette.primary.main : (t.vars || t).palette.divider,
         boxShadow: selected ? `0 0 0 1px ${(t.vars || t).palette.primary.main}` : "none",
+        backgroundColor: selected ? "var(--accent-soft)" : undefined,
       })}
     >
       <CardActionArea onClick={onSelect} aria-pressed={selected} sx={{ p: 1.75, height: "100%", display: "block" }}>
         <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", gap: 1 }}>
-          <Typography sx={{ fontWeight: 650 }}>{s.server}</Typography>
+          <Typography sx={{ fontFamily: "var(--display)", fontWeight: 500, fontSize: 16 }}>{s.server}</Typography>
           {s.scanning ? (
             <Chip size="small" color="info" variant="outlined" label="scanning…" />
           ) : s.error ? (
@@ -72,7 +76,7 @@ function ServerCard({ s, selected, onSelect }: { s: MailServer; selected: boolea
             </Tooltip>
           ) : null}
         </Stack>
-        <Typography sx={{ ...num, fontSize: 28, fontWeight: 650, lineHeight: 1.2, mt: 0.5 }}>{s.scannedAt ? s.mailboxes.toLocaleString("nl-BE") : "—"}</Typography>
+        <Typography sx={{ ...num, fontFamily: "var(--display)", fontSize: 30, fontWeight: 500, lineHeight: 1.2, mt: 0.5 }}>{s.scannedAt ? s.mailboxes.toLocaleString("nl-BE") : "—"}</Typography>
         <Typography variant="caption" color="text.secondary">
           mailboxes
         </Typography>
@@ -107,6 +111,7 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
     enabled: !!current,
     refetchInterval: false,
   });
+  const [view, setView] = useState<"domains" | "accounts">("domains");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "mailboxes", desc: true });
   const rows = useMemo(() => {
@@ -169,7 +174,11 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
               </Typography>
             </Box>
             <Stack direction="row" useFlexGap sx={{ gap: 1.5, alignItems: "center", flexWrap: "wrap" }}>
-              {current.scannedAt && (
+              <ToggleButtonGroup size="small" exclusive value={view} onChange={(_, v) => v && setView(v)} aria-label="Show">
+                <ToggleButton value="domains">Domains</ToggleButton>
+                <ToggleButton value="accounts">Accounts: migrate</ToggleButton>
+              </ToggleButtonGroup>
+              {current.scannedAt && view === "domains" && (
                 <TextField
                   size="small"
                   type="search"
@@ -205,6 +214,8 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
 
           {!current.scannedAt ? (
             <Alert severity="info">Use “Scan {current.server}” to read its mailboxes.</Alert>
+          ) : view === "accounts" ? (
+            <MailAccounts server={current.server} onOpenJob={onOpen} />
           ) : (
             <>
               <TableContainer component={Paper} variant="outlined">

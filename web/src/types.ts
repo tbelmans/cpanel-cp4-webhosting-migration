@@ -297,3 +297,235 @@ export interface MailDomain {
   jobDomain: string;
   jobStatus: Status | "";
 }
+
+/** Disk quota and use of the hosting accounts in the job list, as cPanel counts them (website, databases and mail together). */
+export interface DiskSummary {
+  server: string;
+  /** Accounts the server reported on. */
+  accounts: number;
+  /** Sum of the quotas of the accounts that have one; `unlimited` counts those without. */
+  quotaBytes: number;
+  unlimited: number;
+  usedBytes: number;
+  /** The same for the accounts that are not migrated yet. */
+  remainingAccounts: number;
+  remainingQuotaBytes: number;
+  remainingUnlimited: number;
+  remainingUsedBytes: number;
+}
+
+export interface DiskOverview {
+  total: DiskSummary;
+  servers: { summary: DiskSummary; scanning: boolean; scannedAt: string | null; error: string }[];
+  /** The oldest of the servers' last readings; null when none was read yet. */
+  scannedAt: string | null;
+}
+
+/** Mail migration (part 1): mailboxes and forwarders created in CP4, and the hash file per cPanel server. */
+export type MailStatus = "MAIL_PENDING" | "MAIL_QUEUED" | "MAIL_PROVISIONING" | "MAIL_PROVISIONED" | "MAIL_FAILED";
+/** A mailbox or forwarder: not in CP4 yet, in CP4, refused or failed, or not taken along. */
+export type MailItemStatus = "pending" | "created" | "failed" | "skipped";
+/** Where an account's mail move is: "" not planned. */
+export type MovePhase = "" | "PLANNED" | "WAITING" | "WAITING_DNS" | "CATCHING_UP" | "MOVED" | "ROLLED_BACK";
+
+export interface MailMove {
+  plannedAt: string | null;
+  phase: MovePhase;
+  phaseNote: string;
+  announcedAt: string | null;
+  announceTo: string;
+  lastCopyAt: string | null;
+  switchedAt: string | null;
+  catchUpsDone: number;
+  catchUpNote: string;
+  actionMailAt: string | null;
+  reminderAt: string | null;
+  movedMailAt: string | null;
+  ticketId: number;
+  ticketNumber: string;
+}
+
+/** One mail domain's switch to CP4. */
+export interface MailSwitch {
+  domain: string;
+  /** On Xenius nameservers: cpmigrate switches it; else the customer does. */
+  xeniusDns: boolean;
+  nameservers: string[];
+  routingBefore: string;
+  switchedAt: string | null;
+  mxSeenAt: string | null;
+  undoneAt: string | null;
+  catchUps: number;
+  note: string;
+}
+
+/** The copy of the mail to the mail server: "" never, then queued, copying, copied (counts match), differs, failed. */
+export type CopyStatus = "" | "queued" | "copying" | "copied" | "differs" | "failed";
+
+/** A hosting account with mail on its cPanel server, for the Accounts view of the Mail page. */
+export interface MailAccount {
+  jobId: number;
+  domain: string;
+  cpanelUser: string;
+  jobStatus: Status;
+  /** The website is in CP4 (its project made a mailgroup). Not needed for the mail. */
+  hasProject: boolean;
+  /** The client has a CP4 organisation: needed to create its mailboxes. */
+  hasOrg: boolean;
+  /** Why the account is off the website list ("" when it is on it); its mail is migrated all the same. */
+  removedReason: string;
+  mailDomains: string[];
+  /** From the last mailbox scan. */
+  mailboxes: number;
+  usedBytes: number;
+  mailStatus: MailStatus;
+  mailError: string;
+  copyStatus: CopyStatus;
+  copyError: string;
+  /** The move: when it is planned, where it is, and why it waits. */
+  plannedAt: string | null;
+  phase: MovePhase;
+  phaseNote: string;
+  /** Mailboxes in CP4, and mailboxes that failed. */
+  created: number;
+  failed: number;
+  updatedAt: string | null;
+}
+
+export interface MailReport {
+  at: string;
+  /** The run only read; nothing was created in CP4. */
+  dryRun: boolean;
+  /** otherOrg: the domain belongs to another CP4 organisation and was left out; an operator can choose it for the account. */
+  domains: { domain: string; mailgroupId: number; linked: boolean; note?: string; otherOrg?: number; otherOrgName?: string }[];
+  /** Messages in the cPanel account's own mailbox, where mail to unknown addresses goes by default. */
+  mainMailMessages: number;
+  autoresponders: { address: string; subject: string; active: boolean; note?: string }[];
+  /** What the mail migration does not take along. */
+  needsPerson: string[];
+  /** Mail records CP4 changed when a domain was linked, and that were put back. */
+  dnsChanges?: string[];
+}
+
+export interface MailJob {
+  jobId: number;
+  status: MailStatus;
+  error: string;
+  report: MailReport | null;
+  queuedAt: string | null;
+  finishedAt: string | null;
+  copyStatus: CopyStatus;
+  copyError: string;
+  copyQueuedAt: string | null;
+  copyFinishedAt: string | null;
+  updatedAt: string | null;
+  /** The CP4 organisation an operator chose for the account's mail (0: the hosting client's). */
+  mailOrg: number;
+}
+
+export interface MailboxRow {
+  address: string;
+  domain: string;
+  quotaBytes: number;
+  unlimited: boolean;
+  usedBytes: number;
+  suspended: boolean;
+  /** Kind of password hash on cPanel: sha512, md5, sha256, locked, empty, other, missing. Never the hash. */
+  hashKind: string;
+  autoresponder: boolean;
+  /** False: created in CP4 but no longer on cPanel. */
+  onCpanel: boolean;
+  cp4MailgroupId: number;
+  cp4MailboxId: number;
+  /** The CP4 login (mbXXXXX). */
+  cp4Username: string;
+  cp4QuotaMb: number;
+  cp4Status: string;
+  status: MailItemStatus;
+  note: string;
+  /** The mail server it was copied to, how the copy went, and the counts on both sides after it. */
+  mailServer: string;
+  copyStatus: CopyStatus;
+  copyNote: string;
+  srcMessages: number;
+  dstMessages: number;
+  srcBytes: number;
+  dstBytes: number;
+  copiedAt: string | null;
+}
+
+export interface ForwarderRow {
+  address: string;
+  destinations: string[];
+  keepCopy: boolean;
+  onCpanel: boolean;
+  cp4MailgroupId: number;
+  status: MailItemStatus;
+  note: string;
+}
+
+export interface MailAccountDetail {
+  job: {
+    id: number;
+    domain: string;
+    cpanelUser: string;
+    sourceServer: string;
+    status: Status;
+    cp4ProjectId: number | null;
+    cp4OrganisationId: number | null;
+    /** Why the account is off the website list ("" when it is on it). */
+    removedReason: string;
+  };
+  mail: MailJob;
+  mailboxes: MailboxRow[];
+  forwarders: ForwarderRow[];
+  events: JobEvent[];
+  move: MailMove;
+  switches: MailSwitch[];
+}
+
+/** A rendered customer mail, not sent. */
+export interface MailPreview {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  /** Test mode: every mail goes here instead. */
+  redirectTo: string;
+}
+
+/** How a server's hash file was last written. Counts only: the hashes never leave the server. */
+export interface HashFileInfo {
+  server: string;
+  path: string;
+  at: string | null;
+  count: number;
+  /** Mailboxes in CP4 without a usable hash on cPanel (locked, empty). */
+  leftOut: number;
+  error: string;
+  /** When an operator confirmed it is loaded on the mail server. */
+  loadedAt: string | null;
+}
+
+/** Whether a cPanel server can log in on a CP4 mail server with the mail key (the copy needs it). */
+export interface MailSSHCheck {
+  server: string;
+  mailHost: string;
+  ok: boolean;
+  /** "", nokey, denied, unreachable, hostkey, norsync, nobase, other. */
+  problem: string;
+  /** What was found, and what to do. */
+  message: string;
+  /** Zero time ("0001-…"): never tested. */
+  checkedAt: string;
+  /** Mailboxes of the server's accounts on that mail server. */
+  mailboxes: number;
+}
+
+export interface MailSSHState {
+  /** The mail key's path on the cPanel servers, and the login on the mail servers. */
+  key: string;
+  login: string;
+  port: number;
+  checks: MailSSHCheck[];
+}

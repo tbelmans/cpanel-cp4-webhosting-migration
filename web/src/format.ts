@@ -26,7 +26,9 @@ export function fmtBytes(n: number | null | undefined): string {
     v /= 1024;
     i++;
   }
-  return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+  // Enough digits to tell two large totals apart: 2.04 TB and 1.96 TB, not twice "2.0 TB".
+  const digits = i === 0 || v >= 100 ? 0 : v >= 10 || i < 4 ? 1 : 2;
+  return `${v.toFixed(digits)} ${units[i]}`;
 }
 
 /** A date and time in little room: "27/11 15:17" (the year only when it is not this one). */

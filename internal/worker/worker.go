@@ -43,6 +43,11 @@ type Worker struct {
 	mailMu    sync.Mutex
 	mailScans map[string]bool
 
+	// diskScans are the cPanel servers whose account disk use is being
+	// read right now (see diskscan.go).
+	diskMu    sync.Mutex
+	diskScans map[string]bool
+
 	mu      sync.Mutex
 	running map[int]context.CancelFunc
 

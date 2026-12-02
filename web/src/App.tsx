@@ -19,6 +19,9 @@ const TABS = [
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
 
+/** A tab's counter takes the colour of what it counts. */
+const COUNT_TONE: Partial<Record<TabId, string>> = { errors: "count-bad", dns: "count-warn", migrated: "count-good" };
+
 /** The hash holds the tab and, optionally, the open job: #errors/42. A tab's own address (/mail) opens it too. */
 function readHash(): { tab: TabId; job: number | null } {
   const byPath = TABS.find((x) => window.location.pathname === "/" + x.id);
@@ -57,13 +60,13 @@ export default function App() {
     <ToastProvider>
       <div className="app">
         {/* The Mail page has its own numbers in the header; the others show the migration's. */}
-        {tab === "mail" ? <MailKpiBar /> : <KpiBar config={config.data} />}
+        {tab === "mail" ? <MailKpiBar /> : <KpiBar config={config.data} onNavigate={(t) => go(t, null)} />}
         {config.isError && <div className="inline-error">Could not load config: {(config.error as Error).message}</div>}
         <nav className="tabs" role="tablist">
           {TABS.map((t) => (
             <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? "tab tab-on" : "tab"} onClick={() => go(t.id, null)}>
               {t.label}
-              {counts[t.id] ? <span className="count">{counts[t.id]}</span> : null}
+              {counts[t.id] ? <span className={`count ${COUNT_TONE[t.id] ?? ""}`}>{counts[t.id]}</span> : null}
             </button>
           ))}
         </nav>

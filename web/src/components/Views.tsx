@@ -190,7 +190,7 @@ function RetryControl({ job }: { job: Job }) {
 }
 
 export function ErrorsView({ onOpen }: { onOpen: Open }) {
-  const { approve } = useJobActions();
+  const { approve, remove } = useJobActions();
   const columns: Column[] = [
     domainCol,
     statusCol,
@@ -234,6 +234,25 @@ export function ErrorsView({ onOpen }: { onOpen: Open }) {
               Force approve
             </button>
           )}
+          <button
+            className="danger"
+            disabled={remove.isPending}
+            title="Delete this failed migration from the list. It can be restored under Servers, Removed."
+            onClick={() => {
+              if (
+                confirm(
+                  `Remove the failed migration of ${j.domain} from the list?\n\n` +
+                    "It will not be retried or migrated, and discovery will not add it back. You can restore it in the Servers tab under “Removed”." +
+                    (j.cp4ProjectId
+                      ? `\n\nThe CP4 project #${j.cp4ProjectId} that was already built for it is NOT deleted: remove that in CP4 if it is no longer needed.`
+                      : "\n\nNothing was built in CP4 for it yet."),
+                )
+              )
+                remove.mutate({ ids: [j.id], removed: true, label: j.domain });
+            }}
+          >
+            Remove
+          </button>
         </Stop>
       ),
     },

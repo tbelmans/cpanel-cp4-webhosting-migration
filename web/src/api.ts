@@ -1,4 +1,4 @@
-import type { Config, DnsEmailPreview, Job, JobDetail, JobList, MailDomain, MailServer, RetryStep, ServerSummary, Stats, Status, VisualResult } from "./types";
+import type { Config, DiskOverview, DnsEmailPreview, HashFileInfo, Job, JobDetail, JobList, MailAccount, MailAccountDetail, MailDomain, MailPreview, MailServer, MailSSHState, RetryStep, ServerSummary, Stats, Status, VisualResult } from "./types";
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) {
@@ -89,10 +89,49 @@ export const api = {
   setAutoRepair: (enabled: boolean) => post<{ autoRepair: boolean }>("/settings/auto-repair", { enabled }),
   /** Sends a job that failed verification to the AI repair. */
   aiRepair: (id: number) => post<{ job: Job }>(`/jobs/${id}/retry`, { step: "REPAIR" }),
+  /** Disk quota and use of the hosting accounts, in total and per cPanel server. */
+  disk: () => request<DiskOverview>("/disk"),
+  /** Read quota and use again from one server, or from all without a name. It only reads on the servers. */
+  diskScan: (server?: string) => post<{ started: string[] }>("/disk/scan", server ? { server } : {}),
   /** The cPanel servers with the totals of their last mailbox scan. */
   mailServers: () => request<{ servers: MailServer[] }>("/mail"),
   /** One server's mail domains from its last scan. */
   mailDomains: (server: string) => request<{ server: string; domains: MailDomain[] }>(`/mail/domains?server=${encodeURIComponent(server)}`),
+  /** The hosting accounts of one server with mail on it, and how far their mail migration is. */
+  mailAccounts: (server: string) => request<{ server: string; accounts: MailAccount[] }>(`/mail/accounts?server=${encodeURIComponent(server)}`),
+  /** One account's mail migration: mailboxes, forwarders, report and log. */
+  mailAccount: (id: number) => request<MailAccountDetail>(`/mail/accounts/${id}`),
+  /** Queue part 1 (mailboxes and forwarders in CP4, the hash file) for these accounts. */
+  mailProvision: (ids: number[]) => post<{ queued: number; dryRun: boolean }>("/mail/provision", { ids }),
+  /** Queue the copy of these accounts' mail to the mail servers, with a count on both sides after it. */
+  mailCopy: (ids: number[]) => post<{ queued: number }>("/mail/copy", { ids }),
+  /** Choose the CP4 organisation for an account's mail (one its mail domains belong to; 0 = the client's). */
+  mailOrg: (id: number, org: number) => post<{ id: number; org: number }>("/mail/org", { id, org }),
+  /** Plan the mail move of accounts and mail each customer the announcement. */
+  mailPlan: (ids: number[], at: string, shortNotice: boolean) =>
+    post<{ planned: number[]; problems: Record<string, string>; at: string }>("/mail/plan", { ids, at, shortNotice }),
+  /** Confirm a server's hash file is loaded on the mail server. */
+  mailHashLoaded: (server: string) => post<{ server: string; loadedAt: string }>("/mail/hash-loaded", { server }),
+  /** Move an account's switch to now (after the same checks). */
+  mailSwitchNow: (id: number) => post<{ id: number }>("/mail/switch", { id }),
+  /** Put the mail records and cPanel's routing back as before the switch. */
+  mailUndoSwitch: (id: number) => post<{ id: number }>("/mail/undo-switch", { id }),
+  /** Send the reminder of the records to set. */
+  mailRemind: (id: number) => post<{ id: number }>("/mail/remind", { id }),
+  /** One of the move's mails for an account, rendered but not sent. */
+  mailPreview: (id: number, mail: "announce" | "action" | "moved", lang: string, at?: string) => {
+    const p = new URLSearchParams({ mail, lang });
+    if (at) p.set("at", at);
+    return request<MailPreview>(`/mail/accounts/${id}/preview?${p.toString()}`);
+  },
+  /** Whether the cPanel server can log in on the mail servers of its accounts' mailboxes (last test). */
+  mailSSH: (server: string) => request<MailSSHState>(`/mail/ssh?server=${encodeURIComponent(server)}`),
+  /** Test those logins again. */
+  mailSSHCheck: (server: string) => post<MailSSHState>("/mail/ssh-check", { server }),
+  /** Per server how its hash file was last written (counts, never hashes). */
+  mailHashes: () => request<{ servers: HashFileInfo[] }>("/mail/hashes"),
+  /** Write a server's hash file again with the hashes as cPanel has them now. */
+  mailHashesWrite: (server: string) => post<HashFileInfo>("/mail/hashes", { server }),
   /** Start a mailbox scan of one server, or of all without a name. It only reads on the servers. */
   mailScan: (server?: string) => post<{ started: string[] }>("/mail/scan", server ? { server } : {}),
   /** Puts back the files the AI repair changed. */

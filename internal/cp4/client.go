@@ -108,6 +108,19 @@ func (c *Client) OrganisationRoles(ctx context.Context, orgID int) ([]string, er
 	return out.Organisation.Roles, nil
 }
 
+// OrganisationName reads an organisation's name.
+func (c *Client) OrganisationName(ctx context.Context, orgID int) (string, error) {
+	var out struct {
+		Organisation struct {
+			Name string `json:"name"`
+		} `json:"organisation"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/organisations/%d", orgID), nil, &out); err != nil {
+		return "", err
+	}
+	return out.Organisation.Name, nil
+}
+
 // SetOrganisationRoles replaces an organisation's roles.
 func (c *Client) SetOrganisationRoles(ctx context.Context, orgID int, roles []string) error {
 	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/organisations/%d", orgID), map[string]any{"roles": roles}, nil)

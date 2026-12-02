@@ -9,6 +9,7 @@ import (
 	netmail "net/mail"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -253,6 +254,16 @@ type Migration struct {
 	// (see internal/aifix). Off without an api_key.
 	AI aifix.Config `json:"ai"`
 
+	// MailTarget is how mail is copied to the mail servers CP4 put the
+	// mailboxes on (the mailgroup's mailboxSystem). The copy runs on the
+	// cPanel server and logs in on the mail server with a key kept on the
+	// cPanel servers, whose public half the CP4 mail servers accept.
+	MailTarget MailTarget `json:"mail_target"`
+
+	// MailDNS are the records a mail domain gets when its mail moves to
+	// CP4, and the settings customers are told to use.
+	MailDNS MailDNS `json:"mail_dns"`
+
 	Discovery struct {
 		// Query lists the accounts to migrate. It must return the columns
 		// hosting_id, domain, client_id, cpanel_user, source_server,
@@ -397,6 +408,64 @@ func Load(path string) (*Config, error) {
 	if m.TargetSSH.PrivateKey != "" {
 		m.TargetSSH.PrivateKey = c.Path(m.TargetSSH.PrivateKey)
 	}
+	if len(m.MailDNS.MX) == 0 {
+		m.MailDNS.MX = []MXHost{{"smtp1.xenius.be", 10}, {"smtp2.xenius.be", 20}}
+	}
+	for i, mx := range m.MailDNS.MX {
+		m.MailDNS.MX[i].Host = NormalizeHost(mx.Host)
+	}
+	if m.MailDNS.SPFInclude == "" {
+		m.MailDNS.SPFInclude = "_spf.xenius.be"
+	}
+	if m.MailDNS.Autodiscover == "" {
+		m.MailDNS.Autodiscover = "autodiscover.level27.eu"
+	}
+	if m.MailDNS.ClientHost == "" {
+		m.MailDNS.ClientHost = "mail.xenius.be"
+	}
+	if m.MailDNS.WebmailURL == "" {
+		m.MailDNS.WebmailURL = "https://webmail.xenius.be"
+	}
+	if m.MailTarget.User == "" {
+		m.MailTarget.User = "root"
+	}
+	if m.MailTarget.Port == 0 {
+		m.MailTarget.Port = 22
+	}
+	if m.MailTarget.Path == "" {
+		m.MailTarget.Path = "/data/vmail/{username}"
+	}
+	if m.MailTarget.PrivateKey == "" {
+		m.MailTarget.PrivateKey = "/root/.ssh/cpmigrate_mail"
+	}
+	switch m.MailTarget.Owner {
+	case "":
+		m.MailTarget.Owner = "virtualmail:virtualmail"
+	case "-":
+		m.MailTarget.Owner = ""
+	}
+	switch m.MailTarget.JumpHost {
+	case "":
+		m.MailTarget.JumpHost = "mail.level27.eu"
+	case "-":
+		m.MailTarget.JumpHost = ""
+	}
+	m.MailTarget.JumpHost = NormalizeHost(m.MailTarget.JumpHost)
+	if m.MailTarget.JumpUser == "" {
+		m.MailTarget.JumpUser = m.MailTarget.User
+	}
+	if m.MailTarget.JumpPort == 0 {
+		m.MailTarget.JumpPort = 22
+	}
+	if !strings.HasPrefix(m.MailTarget.PrivateKey, "/") {
+		return nil, fmt.Errorf("migration.mail_target.private_key must be an absolute path on the cPanel servers")
+	}
+	if !strings.HasPrefix(m.MailTarget.Path, "/") || !strings.Contains(m.MailTarget.Path, "{username}") || strings.Contains(m.MailTarget.Path, "..") {
+		return nil, fmt.Errorf("migration.mail_target.path must be an absolute path with {username} in it")
+	}
+	if o := m.MailTarget.Owner; o != "" && !validOwner.MatchString(o) {
+		return nil, fmt.Errorf("migration.mail_target.owner must be user or user:group")
+	}
 	for name, h := range m.CPanelServers {
 		if h.Port == 0 {
 			h.Port = 22
@@ -412,8 +481,68 @@ func Load(path string) (*Config, error) {
 	return &c, nil
 }
 
+// MailTarget is the login on the mail servers and where mail goes there.
+type MailTarget struct {
+	User string `json:"user"` // default root
+	Port int    `json:"port"` // default 22
+	// PrivateKey is the key's path ON THE cPANEL SERVERS (the copy runs
+	// there), default /root/.ssh/cpmigrate_mail. Its public half goes on
+	// the CP4 mail servers, for User.
+	PrivateKey string `json:"private_key"`
+	// Sudo runs rsync's receiving side through sudo -n (for a User that is
+	// not root).
+	Sudo bool `json:"sudo"`
+	// Path is a mailbox's Maildir on the mail server; {username} is the
+	// mailbox's CP4 login (mbXXXXX). Default /data/vmail/{username}.
+	Path string `json:"path"`
+	// Owner is "user:group" the copied files get (rsync --chown): the user
+	// Dovecot runs as on the CP4 mail servers. Default
+	// virtualmail:virtualmail; "-" leaves them to User.
+	Owner string `json:"owner"`
+	// BWLimitKBps caps each copy's bandwidth in KB/s; 0 is no cap.
+	BWLimitKBps int `json:"bwlimit_kbps"`
+	// JumpHost is the public host the connection to the mail servers goes
+	// through: they are on Level27's private network. Default
+	// mail.level27.eu; "-" connects directly. The same key logs in on it,
+	// as JumpUser (default User), on JumpPort (default 22).
+	JumpHost string `json:"jump_host"`
+	JumpUser string `json:"jump_user"`
+	JumpPort int    `json:"jump_port"`
+}
+
+// MailDNS are the DNS records and client settings of the CP4 mail platform.
+type MailDNS struct {
+	// MX are the mail servers, best first. Default smtp1.xenius.be (10)
+	// and smtp2.xenius.be (20).
+	MX []MXHost `json:"mx"`
+	// SPFInclude goes into the domain's SPF record (default _spf.xenius.be).
+	SPFInclude string `json:"spf_include"`
+	// Autodiscover is the target of the _autodiscover._tcp SRV and the
+	// autoconfig CNAME (default autodiscover.level27.eu).
+	Autodiscover string `json:"autodiscover"`
+	// ClientHost is the IMAP/SMTP server mail apps use (default
+	// mail.xenius.be); mail., imap., smtp. and pop. of a domain become a
+	// CNAME to it.
+	ClientHost string `json:"client_host"`
+	// WebmailURL is shown to customers (default https://webmail.xenius.be).
+	WebmailURL string `json:"webmail_url"`
+}
+
+// MXHost is one MX target.
+type MXHost struct {
+	Host     string `json:"host"`
+	Priority int    `json:"priority"`
+}
+
+// MailboxPath is the Maildir of a mailbox with this CP4 login.
+func (m MailTarget) MailboxPath(username string) string {
+	return strings.ReplaceAll(m.Path, "{username}", username)
+}
+
 // IsDryRun reports whether writes are off.
 func (c *Config) IsDryRun() bool { return *c.Migration.DryRun }
+
+var validOwner = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}(:[a-z_][a-z0-9_-]{0,31})?$`)
 
 // DefaultHomeExcludes leave out of the home copy what is not the website:
 // mail and its settings, logs, cPanel/CloudLinux/Imunify state, trash,

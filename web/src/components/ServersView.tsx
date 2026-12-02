@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import type { Job, ServerSummary } from "../types";
-import { fmtDate } from "../format";
+import { fmtBytes, fmtDate } from "../format";
+import { diskQuota, useDisk } from "./disk";
 import { JobsTable, type Column } from "./JobsTable";
 import { JobStatus } from "./StatusBadge";
 import { useToast } from "./Toasts";
@@ -45,6 +46,7 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const servers = useQuery({ queryKey: ["servers"], queryFn: api.servers });
+  const disk = useDisk();
   const list = servers.data?.servers ?? [];
   const [chosen, setChosen] = useChosenServer();
   const [show, setShow] = useState<Show>("all");
@@ -216,6 +218,18 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
                 <dd>{s.closed ?? 0}</dd>
                 <dt>No CP4 org</dt>
                 <dd className={s.missingOrg ? "warn-text" : ""}>{s.missingOrg}</dd>
+                {disk.byServer.get(s.server)?.accounts ? (
+                  <>
+                    <dt className="stat-gap">Quota</dt>
+                    <dd className="stat-gap" title={disk.byServer.get(s.server)!.unlimited ? `${disk.byServer.get(s.server)!.unlimited} accounts have no quota` : undefined}>
+                      {diskQuota(disk.byServer.get(s.server)!.quotaBytes, disk.byServer.get(s.server)!.unlimited, disk.byServer.get(s.server)!.accounts)}
+                    </dd>
+                    <dt>In use</dt>
+                    <dd>{fmtBytes(disk.byServer.get(s.server)!.usedBytes)}</dd>
+                    <dt>Still to migrate</dt>
+                    <dd title="What the accounts that are not migrated yet use on this server">{fmtBytes(disk.byServer.get(s.server)!.remainingUsedBytes)}</dd>
+                  </>
+                ) : null}
               </dl>
             </button>
           );

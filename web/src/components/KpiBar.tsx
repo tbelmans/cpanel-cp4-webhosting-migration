@@ -3,12 +3,27 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import type { Config } from "../types";
 import { useToast } from "./Toasts";
+import { fmtBytes, fmtDate, fmtShortDate } from "../format";
+import { diskQuota, useDisk, useDiskScan } from "./disk";
 
-export function KpiBar({ config }: { config: Config | undefined }) {
+/** The tabs the header can send the operator to. */
+type Target = "servers" | "all" | "migrated" | "errors" | "dns";
+
+/**
+ * The header of the migration pages: how far the migration is, as one bar
+ * over all accounts, the switches that decide what the worker does on its
+ * own, what is waiting for a person, and the batch controls.
+ */
+export function KpiBar({ config, onNavigate }: { config: Config | undefined; onNavigate: (tab: Target) => void }) {
   const qc = useQueryClient();
   const toast = useToast();
   const stats = useQuery({ queryKey: ["stats"], queryFn: api.stats });
   const [limit, setLimit] = useState(20);
+  const disk = useDisk();
+  const diskScan = useDiskScan();
+  const dt = disk.data?.total;
+  // A server that could not be read and has no earlier numbers leaves a hole in the totals.
+  const diskFailed = (disk.data?.servers ?? []).filter((x) => x.error && x.summary.accounts === 0).map((x) => x.summary.server);
 
   const discover = useMutation({
     mutationFn: api.discover,
@@ -142,22 +157,38 @@ export function KpiBar({ config }: { config: Config | undefined }) {
   });
 
   const s = stats.data;
-  const kpis: { label: string; value: number | undefined; tone?: string }[] = [
-    { label: "Active accounts", value: s?.total },
-    { label: "Migrated & live", value: s?.migrated, tone: "good" },
-    { label: "Migrated, DNS untouched", value: s?.completedNoDns, tone: "good" },
-    { label: "In progress", value: s ? s.queued + s.inProgress : undefined, tone: "info" },
-    { label: "Pending", value: s?.pending },
-    { label: "Selected to migrate", value: s?.selectedPending, tone: "good" },
-    { label: "Errors", value: s ? s.failed + s.verificationFailed : undefined, tone: "bad" },
-    { label: "External DNS pending", value: s?.dnsManual, tone: "warn" },
-    { label: "Awaiting DNS cutover", value: s?.verified, tone: "warn" },
-    { label: "Missing CP4 org", value: s?.missingOrg, tone: "bad" },
-  ];
+  const done = s ? s.migrated + s.completedNoDns : 0;
+  // All accounts, from done to still to do. The counts add up to the total.
+  const segments: { key: string; label: string; n: number; tab: Target; hint: string }[] = s
+    ? [
+        { key: "live", label: "Live on CP4", n: s.migrated, tab: "migrated", hint: "Migrated, and DNS points at CP4" },
+        { key: "nodns", label: "Migrated, DNS untouched", n: s.completedNoDns, tab: "migrated", hint: "Migrated; DNS was left alone on purpose (hosted elsewhere, no domain, or Update DNS off)" },
+        { key: "dns", label: "Waiting for DNS", n: s.dnsManual + s.verified, tab: "dns", hint: "Copied and verified; DNS still has to be changed" },
+        { key: "busy", label: "In progress", n: s.queued + s.inProgress, tab: "all", hint: "Queued or being migrated right now" },
+        {
+          key: "attn",
+          label: "Errors and blocked",
+          n: s.failed + s.verificationFailed + s.missingOrg + s.closedFailed,
+          tab: "errors",
+          hint: `${s.failed + s.verificationFailed} failed a step or the check, ${s.missingOrg} have no CP4 organisation, ${s.closedFailed} closed as failed`,
+        },
+        { key: "todo", label: "Still to migrate", n: s.pending, tab: "servers", hint: "Not started yet" },
+      ]
+    : [];
+  // What is waiting for a person, most urgent first.
+  const attention: { n: number; label: string; tone: "bad" | "warn"; tab: Target; hint: string }[] = s
+    ? [
+        { n: s.failed + s.verificationFailed, label: "errors and failed checks", tone: "bad" as const, tab: "errors" as const, hint: "Open the Errors tab" },
+        { n: s.dnsManual, label: "waiting for the customer's DNS", tone: "warn" as const, tab: "dns" as const, hint: "The customer has to change DNS: open the DNS tab" },
+        { n: s.verified, label: "ready for the DNS switch", tone: "warn" as const, tab: "dns" as const, hint: "Verified and waiting for an operator to run the DNS step" },
+        { n: s.missingOrg, label: "without a CP4 organisation", tone: "bad" as const, tab: "all" as const, hint: "Import the organisation in CP4, then run discovery again" },
+      ].filter((a) => a.n > 0)
+    : [];
 
   return (
-    <section className="kpi-wrap">
-      <div className="kpi-head">
+    <>
+    <section className="hero">
+      <div className="hero-top">
         <h1>cPanel → CP4 migration</h1>
         <div className="badges">
           {config && (
@@ -243,7 +274,7 @@ export function KpiBar({ config }: { config: Config | undefined }) {
             </button>
           )}
           {s && (
-            <span className={`badge ${s.paused ? "badge-off" : "badge-on"}`}>
+            <span className={`badge ${s.paused ? "badge-warn" : ""}`}>
               Queue {s.paused ? "paused" : "running"} · {s.running} active{config ? ` / ${config.concurrency}` : ""}
             </span>
           )}
@@ -251,15 +282,74 @@ export function KpiBar({ config }: { config: Config | undefined }) {
         </div>
       </div>
 
-      <div className="kpis">
-        {kpis.map((k) => (
-          <div key={k.label} className={`kpi ${k.tone ? `kpi-${k.tone}` : ""}`}>
-            <div className="kpi-value">{k.value ?? "—"}</div>
-            <div className="kpi-label">{k.label}</div>
-          </div>
-        ))}
+      <div className="hero-figure">
+        <span className="hero-num">{s ? done.toLocaleString("nl-BE") : "—"}</span>
+        <span className="hero-of">of {s ? s.total.toLocaleString("nl-BE") : "…"} accounts migrated</span>
+        {s && s.total > 0 && <span className="hero-pct">{((done / s.total) * 100).toFixed(done / s.total < 0.1 ? 1 : 0)}%</span>}
       </div>
+      <div className="flow" role="img" aria-label={segments.map((g) => `${g.n} ${g.label.toLowerCase()}`).join(", ")}>
+        {segments
+          .filter((g) => g.n > 0)
+          .map((g) => (
+            <span key={g.key} className={`flow-seg seg-${g.key}`} style={{ flex: `${g.n} 1 0` }} title={`${g.n} ${g.label.toLowerCase()}`} />
+          ))}
+      </div>
+      <ul className="legend">
+        {segments.map((g) => (
+          <li key={g.key}>
+            <button type="button" className={`legend-item seg-${g.key}`} onClick={() => onNavigate(g.tab)} title={g.hint}>
+              <span className="legend-dot" />
+              <span className="legend-num">{g.n.toLocaleString("nl-BE")}</span>
+              <span className="legend-label">{g.label}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="hero-disk">
+        <div className="hero-disk-head">
+          <span>Disk space of these accounts on cPanel (website, databases and mail)</span>
+          <span>
+            {disk.scanning ? "reading the servers…" : disk.data?.scannedAt ? <span title={fmtDate(disk.data.scannedAt)}>as of {fmtShortDate(disk.data.scannedAt)}</span> : "not read yet"}
+            <button type="button" className="hero-link" onClick={() => diskScan.mutate()} disabled={diskScan.isPending || disk.scanning}>
+              Refresh
+            </button>
+          </span>
+        </div>
+        {diskFailed.length > 0 && (
+          <div className="hero-warn">
+            {diskFailed.join(", ")} could not be read: the numbers below {diskFailed.length === disk.data?.servers.length ? "are missing" : "are incomplete"}.
+          </div>
+        )}
+        <ul className="legend legend-plain">
+          <li className="legend-item" title={dt?.unlimited ? `${dt.unlimited} accounts have no quota and are not in this sum` : "The quotas of all accounts, added up"}>
+            <span className="legend-num">{dt && dt.accounts ? diskQuota(dt.quotaBytes, dt.unlimited, dt.accounts) : "—"}</span>
+            <span className="legend-label">Total quota{dt?.unlimited ? ` (+ ${dt.unlimited} without quota)` : ""}</span>
+          </li>
+          <li className="legend-item" title="What the accounts use on the cPanel servers right now">
+            <span className="legend-num">{dt && dt.accounts ? fmtBytes(dt.usedBytes) : "—"}</span>
+            <span className="legend-label">In use</span>
+          </li>
+          <li className="legend-item" title={`The quota of the ${dt?.remainingAccounts ?? 0} accounts that are not migrated yet`}>
+            <span className="legend-num">{dt && dt.accounts ? diskQuota(dt.remainingQuotaBytes, dt.remainingUnlimited, dt.remainingAccounts) : "—"}</span>
+            <span className="legend-label">Quota still to migrate{dt?.remainingUnlimited ? ` (+ ${dt.remainingUnlimited} without quota)` : ""}</span>
+          </li>
+          <li className="legend-item" title="What the accounts that are not migrated yet use: the data that still has to be copied">
+            <span className="legend-num">{dt && dt.accounts ? fmtBytes(dt.remainingUsedBytes) : "—"}</span>
+            <span className="legend-label">In use, still to migrate</span>
+          </li>
+        </ul>
+      </div>
+    </section>
 
+    <div className="hero-foot">
+      <div className="attention">
+        {attention.map((a) => (
+          <button key={a.label} type="button" className={`attn attn-${a.tone}`} onClick={() => onNavigate(a.tab)} title={a.hint}>
+            <b>{a.n}</b> {a.label}
+          </button>
+        ))}
+        {s && attention.length === 0 && <span className="attn-none">Nothing is waiting for you.</span>}
+      </div>
       <div className="controls">
         <button onClick={() => discover.mutate()} disabled={discover.isPending}>
           {discover.isPending ? "Discovering…" : "Discover accounts"}
@@ -288,6 +378,7 @@ export function KpiBar({ config }: { config: Config | undefined }) {
           {s?.paused ? "Resume queue" : "Pause queue"}
         </button>
       </div>
-    </section>
+    </div>
+    </>
   );
 }

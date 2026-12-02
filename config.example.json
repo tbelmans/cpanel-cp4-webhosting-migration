@@ -44,6 +44,24 @@
       "private_key": "keys/migrator_ed25519",
       "sshkey_id": 0
     },
+    "mail_dns": {
+      "mx": [{"host": "smtp1.xenius.be", "priority": 10}, {"host": "smtp2.xenius.be", "priority": 20}],
+      "spf_include": "_spf.xenius.be",
+      "autodiscover": "autodiscover.level27.eu",
+      "client_host": "mail.xenius.be",
+      "webmail_url": "https://webmail.xenius.be"
+    },
+    "mail_target": {
+      "user": "root",
+      "port": 22,
+      "private_key": "/root/.ssh/cpmigrate_mail",
+      "path": "/data/vmail/{username}",
+      "owner": "virtualmail:virtualmail",
+      "bwlimit_kbps": 0,
+      "jump_host": "mail.level27.eu",
+      "jump_user": "root",
+      "jump_port": 22
+    },
     "cpanel_servers": {
       "web2": { "host": "web2.xenius.be", "port": 22, "user": "root", "private_key": "keys/cpanel_root_ed25519", "sudo": false },
       "web4": { "host": "web4.xenius.be", "port": 22, "user": "root", "private_key": "keys/cpanel_root_ed25519", "sudo": false }

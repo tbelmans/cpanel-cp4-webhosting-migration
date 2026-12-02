@@ -1,0 +1,478 @@
+import { useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../api";
+import Alert from "@mui/material/Alert";
+import Box from "@mui/material/Box";
+import Button from "@mui/material/Button";
+import Checkbox from "@mui/material/Checkbox";
+import Chip from "@mui/material/Chip";
+import Dialog from "@mui/material/Dialog";
+import DialogActions from "@mui/material/DialogActions";
+import DialogContent from "@mui/material/DialogContent";
+import DialogContentText from "@mui/material/DialogContentText";
+import DialogTitle from "@mui/material/DialogTitle";
+import FormControlLabel from "@mui/material/FormControlLabel";
+import Paper from "@mui/material/Paper";
+import Stack from "@mui/material/Stack";
+import Switch from "@mui/material/Switch";
+import Table from "@mui/material/Table";
+import TableBody from "@mui/material/TableBody";
+import TableCell from "@mui/material/TableCell";
+import TableContainer from "@mui/material/TableContainer";
+import TableHead from "@mui/material/TableHead";
+import TableRow from "@mui/material/TableRow";
+import TextField from "@mui/material/TextField";
+import Tooltip from "@mui/material/Tooltip";
+import Typography from "@mui/material/Typography";
+import type { MailAccount } from "../types";
+import { fmtBytes, fmtDate, fmtShortDate } from "../format";
+import { StatusBadge } from "./StatusBadge";
+import {
+  COPY_BUSY,
+  COPY_STATUS,
+  MAIL_BUSY,
+  MAIL_STATUS,
+  useHashFiles,
+  useHashFileWrite,
+  useMailAccounts,
+  useMailCopy,
+  useMailProvision,
+  useMailSSH,
+  useMailSSHCheck,
+  PHASE,
+  useHashLoaded,
+  useMailPlan,
+} from "./mailMigration";
+import { MailPreview } from "./MailPreviewDialog";
+import { MailAccountDrawer } from "./MailAccountDrawer";
+
+const num = { fontVariantNumeric: "tabular-nums" } as const;
+const mono = { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 } as const;
+
+/** Why an account cannot be ticked, or null when it can. */
+function blocked(a: MailAccount): string | null {
+  if (!a.hasOrg) return "The client has no CP4 organisation: import the client into CP4 first";
+  if (MAIL_BUSY.includes(a.mailStatus) && (a.created === 0 || COPY_BUSY.includes(a.copyStatus))) return "Queued or running";
+  return null;
+}
+
+/** Next week's Tuesday at 09:00, as a datetime-local value: a sensible first date to plan for. */
+function defaultMoveAt(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 7 + ((9 - d.getDay()) % 7));
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T09:00`;
+}
+
+/** The account's mailboxes can be created (again): part 1. */
+const canCreate = (a: MailAccount) => a.hasOrg && !MAIL_BUSY.includes(a.mailStatus);
+/** The account has mailboxes in CP4 to copy mail into: parts 2 and 3. */
+const canCopy = (a: MailAccount) => a.created > 0 && !COPY_BUSY.includes(a.copyStatus);
+
+/** The website's side of an account, in a few words. */
+function WebsiteCell({ a, onOpenJob }: { a: MailAccount; onOpenJob: (id: number) => void }) {
+  if (a.removedReason) {
+    return (
+      <Tooltip title={`Off the website list: ${a.removedReason}`}>
+        <Typography variant="body2" color="text.secondary">
+          Off the website list
+        </Typography>
+      </Tooltip>
+    );
+  }
+  return (
+    <Box
+      component="span"
+      role="link"
+      tabIndex={0}
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenJob(a.jobId);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.stopPropagation();
+          onOpenJob(a.jobId);
+        }
+      }}
+      title="Open the website migration"
+    >
+      <StatusBadge status={a.jobStatus} />
+    </Box>
+  );
+}
+
+/**
+ * Can this cPanel server log in on the CP4 mail servers its accounts'
+ * mailboxes are on? The copy runs from here with the mail key; a mail server
+ * that does not accept it is shown with what to do.
+ */
+function MailSSHPanel({ server }: { server: string }) {
+  const q = useMailSSH(server);
+  const check = useMailSSHCheck();
+  const checks = q.data?.checks ?? [];
+  if (checks.length === 0) return null;
+  const never = (at: string) => !at || at.startsWith("0001-");
+  const bad = checks.filter((c) => !c.ok && !never(c.checkedAt));
+  const untested = checks.filter((c) => never(c.checkedAt));
+  const button = (
+    <Button color="inherit" size="small" variant="outlined" onClick={() => check.mutate(server)} disabled={check.isPending} sx={{ whiteSpace: "nowrap" }}>
+      {check.isPending ? "Testing…" : "Test connections"}
+    </Button>
+  );
+  if (bad.length > 0) {
+    return (
+      <Alert severity="warning" action={button} sx={{ mb: 2 }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+          {server} cannot copy mail to {bad.length === 1 ? "a CP4 mail server" : `${bad.length} CP4 mail servers`}
+        </Typography>
+        <Box component="ul" sx={{ m: 0, mt: 0.5, pl: 2.5, "& li": { mb: 0.5 } }}>
+          {bad.map((c) => (
+            <li key={c.mailHost}>
+              <strong>{c.mailHost}</strong> ({c.mailboxes} mailbox{c.mailboxes === 1 ? "" : "es"}): {c.message}{" "}
+              <Typography component="span" variant="caption" color="text.secondary">
+                Tested {fmtShortDate(c.checkedAt)}.
+              </Typography>
+            </li>
+          ))}
+        </Box>
+      </Alert>
+    );
+  }
+  return (
+    <Alert severity={untested.length ? "info" : "success"} action={button} sx={{ mb: 2 }}>
+      {untested.length
+        ? `Not tested yet: can ${server} log in on ${untested.map((c) => c.mailHost).join(", ")} with ${q.data?.key}?`
+        : `${server} logs in on ${checks.map((c) => c.mailHost).join(", ")} with the mail key (${q.data?.key}).`}
+    </Alert>
+  );
+}
+
+/** The hash file of a server: where it is and what is in it, never its contents. */
+function HashFilePanel({ server }: { server: string }) {
+  const files = useHashFiles();
+  const write = useHashFileWrite();
+  const loaded = useHashLoaded();
+  const f = files.data?.servers.find((s) => s.server === server);
+  const confirmed = !!f?.at && !!f.loadedAt && f.loadedAt >= f.at;
+  return (
+    <Paper variant="outlined" sx={{ p: 1.75, mb: 2, display: "flex", flexWrap: "wrap", gap: 1.5, alignItems: "center", justifyContent: "space-between" }}>
+      <Box sx={{ minWidth: 0 }}>
+        <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+          Hash file for {server}
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          {!f?.at
+            ? "Not written yet. It is written after each account whose mailboxes were created."
+            : `${f.count} mailbox${f.count === 1 ? "" : "es"} in it` +
+              (f.leftOut ? `, ${f.leftOut} left out (suspended or no password on cPanel)` : "") +
+              `. Written ${fmtShortDate(f.at)}.`}
+        </Typography>
+        {f?.path && (
+          <Typography variant="caption" color="text.secondary" sx={{ ...mono, display: "block", overflowWrap: "anywhere" }}>
+            {f.path} (on the migration host, readable by cpmigrate only)
+          </Typography>
+        )}
+        {f?.error && (
+          <Typography variant="body2" color="error" sx={{ mt: 0.5 }}>
+            Last write failed: {f.error}
+          </Typography>
+        )}
+        {f?.at && (
+          <Typography variant="body2" sx={{ mt: 0.5 }} color={confirmed ? "success.main" : "warning.main"}>
+            {confirmed
+              ? `Confirmed loaded on the mail server ${fmtShortDate(f.loadedAt!)}.`
+              : "Not confirmed loaded on the mail server since it was written: mail moves of this server wait for it."}
+          </Typography>
+        )}
+      </Box>
+      <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: "wrap" }}>
+        {f?.at && !confirmed && (
+          <Tooltip title="Once the file (as written at the time shown) is loaded on the mail server: the passwords then work after the switch">
+            <span>
+              <Button variant="contained" onClick={() => loaded.mutate(server)} disabled={loaded.isPending}>
+                Hash file loaded
+              </Button>
+            </span>
+          </Tooltip>
+        )}
+        <Tooltip title="Reads the password hashes on cPanel again: customers change passwords until the mail is switched">
+          <span>
+            <Button variant="outlined" onClick={() => write.mutate(server)} disabled={write.isPending}>
+              {write.isPending ? "Writing…" : "Write again"}
+            </Button>
+          </span>
+        </Tooltip>
+      </Stack>
+    </Paper>
+  );
+}
+
+/**
+ * The accounts of one server with mail on it, and part 1 of their mail
+ * migration: tick accounts and create their mailboxes and forwarders in CP4.
+ */
+export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob: (id: number) => void }) {
+  const accounts = useMailAccounts(server);
+  const provision = useMailProvision();
+  const copy = useMailCopy();
+  const plan = useMailPlan();
+  const [planAt, setPlanAt] = useState(defaultMoveAt());
+  const [shortNotice, setShortNotice] = useState(false);
+  const config = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: false });
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [open, setOpen] = useState<number | null>(null);
+  const [confirm, setConfirm] = useState<"create" | "copy" | "plan" | null>(null);
+  const [search, setSearch] = useState("");
+  const [todoOnly, setTodoOnly] = useState(false);
+
+  const rows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return (accounts.data?.accounts ?? []).filter(
+      (a) =>
+        (!todoOnly || a.mailStatus !== "MAIL_PROVISIONED") &&
+        (!q || a.domain.toLowerCase().includes(q) || a.cpanelUser.toLowerCase().includes(q) || a.mailDomains.some((d) => d.includes(q))),
+    );
+  }, [accounts.data, search, todoOnly]);
+  const tickable = rows.filter((a) => !blocked(a));
+  const chosen = tickable.filter((a) => picked.has(a.jobId));
+  const allTicked = tickable.length > 0 && chosen.length === tickable.length;
+  const toggle = (id: number) =>
+    setPicked((p) => {
+      const n = new Set(p);
+      if (n.has(id)) n.delete(id);
+      else n.add(id);
+      return n;
+    });
+  const forCreate = chosen.filter(canCreate);
+  const forCopy = chosen.filter(canCopy);
+  const forPlan = chosen.filter((a) => a.hasOrg && !["WAITING_DNS", "CATCHING_UP", "MOVED"].includes(a.phase));
+  const list = confirm === "copy" ? forCopy : confirm === "plan" ? forPlan : forCreate;
+  const listBoxes = list.reduce((n, a) => n + (confirm === "copy" ? a.created : a.mailboxes), 0);
+  const listBytes = list.reduce((n, a) => n + a.usedBytes, 0);
+  const copyBlocked = !config.data ? "Loading…" : config.data.dryRun ? "Dry run is on: nothing is copied" : "";
+
+  return (
+    <Box>
+      <MailSSHPanel server={server} />
+      <HashFilePanel server={server} />
+
+      <Stack direction="row" useFlexGap sx={{ flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 1.5, mb: 1.5 }}>
+        <Stack direction="row" useFlexGap sx={{ gap: 1.5, alignItems: "center", flexWrap: "wrap" }}>
+          <TextField
+            size="small"
+            type="search"
+            placeholder="Search account or mail domain"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            sx={{ width: { xs: "100%", sm: 300 } }}
+            slotProps={{ htmlInput: { "aria-label": "Search account or mail domain" } }}
+          />
+          <FormControlLabel control={<Switch checked={todoOnly} onChange={(e) => setTodoOnly(e.target.checked)} />} label="Not in CP4 yet" />
+        </Stack>
+        <Stack direction="row" useFlexGap sx={{ gap: 1.5, flexWrap: "wrap" }}>
+          <Button variant="contained" disabled={forCreate.length === 0 || provision.isPending} onClick={() => setConfirm("create")}>
+            Create mailboxes in CP4{forCreate.length ? ` (${forCreate.length})` : ""}
+          </Button>
+          <Tooltip title={copyBlocked || "Pick a date; each customer gets the announcement now"}>
+            <span>
+              <Button variant="outlined" disabled={!!copyBlocked || forPlan.length === 0 || plan.isPending} onClick={() => setConfirm("plan")}>
+                Plan mail move{forPlan.length ? ` (${forPlan.length})` : ""}
+              </Button>
+            </span>
+          </Tooltip>
+          <Tooltip title={copyBlocked || (chosen.length > 0 && forCopy.length === 0 ? "None of the ticked accounts has mailboxes in CP4 yet" : "")}>
+            <span>
+              <Button variant="contained" disabled={!!copyBlocked || forCopy.length === 0 || copy.isPending} onClick={() => setConfirm("copy")}>
+                Copy mail{forCopy.length ? ` (${forCopy.length})` : ""}
+              </Button>
+            </span>
+          </Tooltip>
+        </Stack>
+      </Stack>
+
+      {accounts.isError && <Alert severity="error">Could not load the accounts: {(accounts.error as Error).message}</Alert>}
+
+      <TableContainer component={Paper} variant="outlined">
+        <Table size="small" sx={{ "& td, & th": { py: 1 } }}>
+          <TableHead>
+            <TableRow>
+              <TableCell padding="checkbox">
+                <Checkbox
+                  checked={allTicked}
+                  indeterminate={chosen.length > 0 && !allTicked}
+                  disabled={tickable.length === 0}
+                  onChange={() => setPicked(allTicked ? new Set() : new Set(tickable.map((a) => a.jobId)))}
+                  slotProps={{ input: { "aria-label": "Tick every account" } }}
+                />
+              </TableCell>
+              <TableCell>Account</TableCell>
+              <TableCell>Website</TableCell>
+              <TableCell>Mail domains</TableCell>
+              <TableCell align="right">Mailboxes</TableCell>
+              <TableCell align="right">In use</TableCell>
+              <TableCell>Mail migration</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {rows.map((a) => {
+              const why = blocked(a);
+              const st = MAIL_STATUS[a.mailStatus];
+              const cs = COPY_STATUS[a.copyStatus];
+              return (
+                <TableRow key={a.jobId} hover onClick={() => setOpen(a.jobId)} sx={{ cursor: "pointer" }} selected={picked.has(a.jobId) && !why}>
+                  <TableCell padding="checkbox" onClick={(e) => e.stopPropagation()}>
+                    <Tooltip title={why ?? ""}>
+                      <span>
+                        <Checkbox
+                          checked={picked.has(a.jobId) && !why}
+                          disabled={!!why}
+                          onChange={() => toggle(a.jobId)}
+                          slotProps={{ input: { "aria-label": `Tick ${a.domain}` } }}
+                        />
+                      </span>
+                    </Tooltip>
+                  </TableCell>
+                  <TableCell>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {a.domain}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" sx={mono}>
+                      {a.cpanelUser}
+                    </Typography>
+                  </TableCell>
+                  <TableCell>
+                    <WebsiteCell a={a} onOpenJob={onOpenJob} />
+                  </TableCell>
+                  <TableCell sx={{ fontSize: 13, overflowWrap: "anywhere", maxWidth: 260 }}>{a.mailDomains.join(", ")}</TableCell>
+                  <TableCell align="right" sx={num}>
+                    {a.mailboxes}
+                  </TableCell>
+                  <TableCell align="right" sx={{ ...num, whiteSpace: "nowrap" }}>
+                    {fmtBytes(a.usedBytes)}
+                  </TableCell>
+                  <TableCell>
+                    <Tooltip title={a.mailError || (a.updatedAt ? `Last change ${fmtDate(a.updatedAt)}` : "")}>
+                      <Chip size="small" color={st.color} variant={st.color === "default" ? "outlined" : "filled"} label={st.label} />
+                    </Tooltip>
+                    {(a.created > 0 || a.failed > 0) && (
+                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
+                        {a.created} mailbox{a.created === 1 ? "" : "es"} created{a.failed ? `, ${a.failed} failed` : ""}
+                      </Typography>
+                    )}
+                    {a.copyStatus && (
+                      <Tooltip title={a.copyError}>
+                        <Chip size="small" sx={{ mt: 0.75 }} color={cs.color} variant={cs.color === "default" ? "outlined" : "filled"} label={cs.label} />
+                      </Tooltip>
+                    )}
+                    {a.phase && (
+                      <Tooltip title={a.phaseNote}>
+                        <Box sx={{ mt: 0.75 }}>
+                          <Chip size="small" color={PHASE[a.phase].color} label={PHASE[a.phase].label} />
+                          {a.plannedAt && ["PLANNED", "WAITING"].includes(a.phase) && (
+                            <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
+                              {fmtDate(a.plannedAt)}
+                            </Typography>
+                          )}
+                        </Box>
+                      </Tooltip>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+            {rows.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={7} sx={{ color: "text.secondary" }}>
+                  {accounts.isLoading ? "Loading…" : search || todoOnly ? "No account matches." : "No account on this server has mail here. Scan the server first."}
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </TableContainer>
+
+      <Dialog open={confirm !== null} onClose={() => setConfirm(null)} maxWidth="sm" fullWidth>
+        <DialogTitle>
+          {confirm === "copy" ? "Copy the mail to the mail servers?" : confirm === "plan" ? "Plan the mail move" : "Create mailboxes in CP4?"}
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText component="div">
+            <Typography sx={{ mb: 1.5 }}>
+              {list.length} account{list.length === 1 ? "" : "s"} with {confirm === "copy" ? "" : "about "}
+              {listBoxes} mailbox{listBoxes === 1 ? "" : "es"}
+              {confirm === "copy" ? ` (about ${fmtBytes(listBytes)})` : ""}:{" "}
+              {list
+                .slice(0, 6)
+                .map((a) => a.domain)
+                .join(", ")}
+              {list.length > 6 ? `, and ${list.length - 6} more` : ""}.
+            </Typography>
+            {confirm === "plan" && (
+              <Box sx={{ mb: 2 }}>
+                <Stack direction="row" useFlexGap sx={{ gap: 2, alignItems: "center", flexWrap: "wrap", mb: 1.5 }}>
+                  <TextField
+                    type="datetime-local"
+                    size="small"
+                    label="Move on"
+                    value={planAt}
+                    onChange={(e) => setPlanAt(e.target.value)}
+                    slotProps={{ inputLabel: { shrink: true } }}
+                  />
+                  <FormControlLabel
+                    control={<Checkbox checked={shortNotice} onChange={(e) => setShortNotice(e.target.checked)} />}
+                    label="Short notice (fewer than 5 working days)"
+                  />
+                </Stack>
+                <Typography variant="body2" sx={{ mb: 1 }}>
+                  Each customer gets this announcement now (in their own language). On the date: a last copy, then the switch: Xenius DNS by us, own DNS by the
+                  customer with the records we send that morning. After the switch, mail that still arrives on cPanel is copied across for three days.
+                </Typography>
+                {list[0] && <MailPreview id={list[0].jobId} mail="announce" at={planAt} />}
+              </Box>
+            )}
+            {confirm !== "plan" && <Typography sx={{ mb: 1 }}>For each account this</Typography>}
+            {confirm === "plan" ? null : confirm === "copy" ? (
+              <Box component="ul" sx={{ m: 0, pl: 2.5, "& li": { mb: 0.5 } }}>
+                <li>copies every mailbox that is in CP4 from {server} straight to the mail server of its mailgroup, into the mailbox's folder there (rsync: only what changed, and what is gone on cPanel is removed there);</li>
+                <li>then counts the messages per folder on both sides.</li>
+              </Box>
+            ) : (
+              <Box component="ul" sx={{ m: 0, pl: 2.5, "& li": { mb: 0.5 } }}>
+                <li>
+                  links its mail domains to the account's mailgroup in CP4 (the one its website project made, or a new one for an account with only mail), and puts back any mail
+                  record CP4 changes on the way;
+                </li>
+                <li>creates its mailboxes (with a random password) and forwarders, and turns an active autoresponder into out-of-office;</li>
+                <li>writes the hash file of {server} again.</li>
+              </Box>
+            )}
+            <Typography sx={{ mt: 1.5 }} hidden={confirm === "plan"}>
+              {confirm === "copy"
+                ? "Mail keeps going to cPanel: no MX changes. Copy again before the switch, and once after it; each copy only sends what changed."
+                : "Mail keeps going to cPanel: nothing is copied and no MX changes. In dry run it only reads."}
+            </Typography>
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setConfirm(null)}>Cancel</Button>
+          <Button
+            variant="contained"
+            onClick={() => {
+              const ids = list.map((a) => a.jobId);
+              if (confirm === "copy") copy.mutate(ids);
+              else if (confirm === "plan") plan.mutate({ ids, at: planAt, shortNotice });
+              else provision.mutate(ids);
+              setPicked(new Set());
+              setConfirm(null);
+            }}
+          >
+            {confirm === "copy" ? "Copy mail" : confirm === "plan" ? "Plan and announce" : "Create mailboxes"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <MailAccountDrawer id={open} onClose={() => setOpen(null)} onOpenJob={onOpenJob} />
+    </Box>
+  );
+}
