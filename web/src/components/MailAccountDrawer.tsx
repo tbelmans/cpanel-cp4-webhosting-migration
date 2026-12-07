@@ -28,17 +28,23 @@ import {
   useMailOrg,
   useMailProvision,
   useMailRemind,
+  useMailStopWaiting,
+  OVERDUE_DAYS,
+  daysWaiting,
+  useMailHandover,
   useMailSwitchNow,
-  useMailUndoSwitch,
+  useMailRevert,
 } from "./mailMigration";
 import { MailPreviewDialog, type MoveMail } from "./MailPreviewDialog";
 import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
 import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
+import Checkbox from "@mui/material/Checkbox";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
-import type { MailboxRow } from "../types";
+import type { MailboxRow, MailSwitch } from "../types";
 
 const mono = { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 } as const;
 const num = { fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" } as const;
@@ -71,6 +77,32 @@ function Address({ value }: { value: string }) {
   );
 }
 
+/** Whether the message with the mailbox's contacts, calendars and signatures is in it. */
+function HandoverLine({ m }: { m: MailboxRow }) {
+  if (!m.handoverAt && !m.handoverNote) return null;
+  const done = !!m.handoverAt;
+  const nothing = m.handoverNote.startsWith("nothing to bring");
+  return (
+    <Box sx={{ mt: 0.75, color: done ? "text.secondary" : "warning.main" }}>
+      Contacts, calendars, signatures: {done ? (nothing ? "nothing to bring along" : m.handoverNote) : `not yet: ${m.handoverNote}`}
+      {done && (
+        <Typography variant="caption" color="text.secondary" sx={{ ml: 1 }}>
+          {fmtDate(m.handoverAt!)}
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
+/** Where a domain's MX sends its mail, in words. */
+const MX_STATE: Record<string, string> = {
+  cp4: "the new mail servers",
+  "cp4+cpanel": "the new mail servers, with the old cPanel server still listed as a backup",
+  shared: "the new servers and the old cPanel server at the same preference",
+  cpanel: "the old cPanel server",
+  elsewhere: "neither the new servers nor the old cPanel server",
+};
+
 /** How a mailbox's copy went, in one line. */
 function CopyLine({ m }: { m: MailboxRow }) {
   if (!m.copyStatus) return null;
@@ -99,16 +131,21 @@ function ItemChip({ status }: { status: keyof typeof ITEM_STATUS }) {
 }
 
 /** One account's mail migration, part 1: what is in CP4 and what needs a person. */
-export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | null; onClose: () => void; onOpenJob: (id: number) => void }) {
+export function MailAccountDrawer({ id, onClose }: { id: number | null; onClose: () => void }) {
   const q = useMailAccount(id);
   const provision = useMailProvision();
   const copy = useMailCopy();
   const switchNow = useMailSwitchNow();
   const chooseOrg = useMailOrg();
-  const undo = useMailUndoSwitch();
+  const revert = useMailRevert();
   const remind = useMailRemind();
+  const handover = useMailHandover();
+  const [confirmHandover, setConfirmHandover] = useState(false);
   const [preview, setPreview] = useState<MoveMail | null>(null);
-  const [confirmUndo, setConfirmUndo] = useState(false);
+  const [confirmRevert, setConfirmRevert] = useState(false);
+  const [notifyCustomer, setNotifyCustomer] = useState(true);
+  const stopWaiting = useMailStopWaiting();
+  const [confirmStop, setConfirmStop] = useState(false);
   const config = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: false });
   const d = q.data;
   const st = d ? MAIL_STATUS[d.mail.status] : null;
@@ -157,13 +194,7 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                 Off the website list
               </Typography>
             ) : (
-              <Box
-                component="button"
-                type="button"
-                onClick={() => onOpenJob(d.job.id)}
-                sx={{ all: "unset", cursor: "pointer", display: "inline-flex", gap: 1, alignItems: "center" }}
-                title="Open the website migration"
-              >
+              <Box sx={{ display: "inline-flex", gap: 1, alignItems: "center" }} title="Where the website migration of this account is">
                 <Typography variant="body2" color="text.secondary">
                   Website
                 </Typography>
@@ -249,8 +280,11 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
             {(() => {
               const mv = d.move;
               const ph = PHASE[mv.phase];
-              const waitingOwn = d.switches.some((s) => !s.xeniusDns && !s.switchedAt);
+              const waitingOwn = d.switches.some((s) => !s.xeniusDns && !s.switchedAt && !s.stoppedAt);
               const anySwitched = d.switches.some((s) => !!s.switchedAt);
+              const stoppable =
+                ["PLANNED", "WAITING"].includes(mv.phase) || (["WAITING_DNS", "CATCHING_UP"].includes(mv.phase) && d.switches.some((s) => !s.switchedAt && !s.stoppedAt));
+              const days = daysWaiting(mv.phase, mv.actionMailAt);
               const line = (label: string, value: string | null | undefined) =>
                 value ? (
                   <Typography variant="body2">
@@ -264,18 +298,33 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                 <Box>
                   <Stack direction="row" useFlexGap sx={{ gap: 1, alignItems: "center", flexWrap: "wrap", mb: 1 }}>
                     {mv.phase ? <Chip color={ph.color} label={ph.label} /> : <Typography color="text.secondary">Not planned yet: tick the account and use “Plan mail move”.</Typography>}
-                    {mv.plannedAt && <Typography variant="body2">for {fmtDate(mv.plannedAt)}</Typography>}
+                    {mv.plannedAt && ["PLANNED", "WAITING"].includes(mv.phase) && <Typography variant="body2">for {fmtDate(mv.plannedAt)}</Typography>}
                   </Stack>
+                  {mv.alert && (
+                    <Alert severity="error" sx={{ mb: 1 }}>
+                      <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
+                        {mv.alert.split("\n").map((l) => (
+                          <li key={l}>{l}</li>
+                        ))}
+                      </Box>
+                    </Alert>
+                  )}
                   {mv.phaseNote && (
                     <Alert severity={mv.phase === "WAITING" ? "warning" : "info"} sx={{ mb: 1 }}>
                       {mv.phaseNote}
                     </Alert>
                   )}
+                  {days !== null && (
+                    <Typography variant="body2" sx={{ mb: 0.5, color: days >= OVERDUE_DAYS ? "error.main" : "text.primary", fontWeight: days >= OVERDUE_DAYS ? 600 : 400 }}>
+                      Waiting {days} day{days === 1 ? "" : "s"} for the customer to change the MX
+                      {days >= OVERDUE_DAYS ? ": call them, or stop waiting" : `; reminders go out after 3, 7 and 14 days, an alert after ${OVERDUE_DAYS}`}
+                    </Typography>
+                  )}
                   {line("Announced", mv.announcedAt ? `${fmtDate(mv.announcedAt)} to ${mv.announceTo}` : null)}
                   {line("Records mail", mv.actionMailAt ? fmtDate(mv.actionMailAt) + (mv.ticketNumber ? ` (ticket #${mv.ticketNumber})` : "") : null)}
-                  {line("Reminder", mv.reminderAt ? fmtDate(mv.reminderAt) : null)}
+                  {line("Reminders", mv.reminders > 0 ? `${mv.reminders} sent, the last ${fmtDate(mv.reminderAt)}` : null)}
                   {line("Last copy before the switch", mv.lastCopyAt ? fmtDate(mv.lastCopyAt) : null)}
-                  {line("Switched", mv.switchedAt ? fmtDate(mv.switchedAt) : null)}
+                  {line("Started", mv.switchedAt ? fmtDate(mv.switchedAt) : null)}
                   {line("Catch-up", mv.catchUpNote || null)}
                   {line("New settings mailed", mv.movedMailAt ? fmtDate(mv.movedMailAt) : null)}
                   {d.switches.length > 0 && (
@@ -301,7 +350,30 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                                 )}
                               </TableCell>
                               <TableCell sx={{ fontSize: 13 }}>
-                                {s.switchedAt ? `${fmtDate(s.switchedAt)}, catch-up ${s.catchUps}/5` : s.undoneAt ? `undone ${fmtDate(s.undoneAt)}` : "not yet"}
+                                {s.switchedAt
+                                  ? `${fmtDate(s.switchedAt)}, catch-up ${s.catchUps}/5`
+                                  : s.stoppedAt
+                                    ? `stopped waiting ${fmtDate(s.stoppedAt)}: its mail stays on cPanel`
+                                    : s.undoneAt
+                                      ? `reverted to cPanel ${fmtDate(s.undoneAt)}`
+                                      : "not yet"}
+                                {!s.switchedAt && s.undoneAt && <BackCopyLine s={s} />}
+                                {!s.xeniusDns && s.mxState && (
+                                  <Typography variant="caption" sx={{ display: "block", color: ["cp4"].includes(s.mxState) ? "text.secondary" : s.switchedAt ? "error.main" : "text.secondary" }}>
+                                    MX: {MX_STATE[s.mxState]}
+                                    {s.mxCheckedAt ? ` (looked ${fmtDate(s.mxCheckedAt)})` : ""}
+                                  </Typography>
+                                )}
+                                {s.switchedAt && (s.proxyAt || s.proxyNote) && (
+                                  <Typography variant="caption" sx={{ display: "block", color: s.proxyAt ? "text.secondary" : "warning.main" }}>
+                                    {s.proxyAt ? `mail.${s.domain} on the mail proxy since ${fmtDate(s.proxyAt)}` : `mail.${s.domain} not on the mail proxy yet: ${s.proxyNote}`}
+                                  </Typography>
+                                )}
+                                {s.switchedAt && !s.routedAt && (
+                                  <Typography variant="caption" color="warning.main" sx={{ display: "block" }}>
+                                    cPanel still delivers this domain's mail locally (tried again every 5 minutes)
+                                  </Typography>
+                                )}
                                 {s.note && (
                                   <Typography variant="caption" color="error" sx={{ display: "block" }}>
                                     {s.note}
@@ -335,8 +407,18 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                       </Button>
                     )}
                     {anySwitched && (
-                      <Button size="small" color="error" variant="outlined" disabled={undo.isPending} onClick={() => setConfirmUndo(true)}>
-                        Undo mail switch
+                      <Button size="small" variant="outlined" onClick={() => setPreview("reverted")}>
+                        Preview revert mail
+                      </Button>
+                    )}
+                    {anySwitched && (
+                      <Button size="small" color="error" variant="outlined" disabled={revert.isPending} onClick={() => setConfirmRevert(true)}>
+                        Revert to cPanel
+                      </Button>
+                    )}
+                    {stoppable && (
+                      <Button size="small" variant="outlined" disabled={stopWaiting.isPending} onClick={() => setConfirmStop(true)}>
+                        {["PLANNED", "WAITING"].includes(mv.phase) ? "Stop the move" : "Stop waiting"}
                       </Button>
                     )}
                   </Stack>
@@ -373,14 +455,14 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                       <TableCell>Address</TableCell>
                       <TableCell>Password</TableCell>
                       <TableCell align="right">In use</TableCell>
-                      <TableCell>CP4 login</TableCell>
+                      <TableCell title="The mailbox's name in CP4 and its folder on the mail server; customers log in with the address">CP4 mailbox</TableCell>
                       <TableCell>Status</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
                     {d.mailboxes.map((m) => {
                       const hk = HASH_KIND[m.hashKind] ?? HASH_KIND.other;
-                      const extra = !!m.note || !!m.copyStatus || !!m.copyNote;
+                      const extra = !!m.note || !!m.copyStatus || !!m.copyNote || !!m.handoverAt || !!m.handoverNote;
                       const split = extra ? { "& td": { borderBottom: 0 } } : undefined;
                       return (
                         <Fragment key={m.address}>
@@ -428,6 +510,7 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                                 {m.copyNote && (
                                   <Box sx={{ color: m.copyStatus === "failed" ? "error.main" : "warning.main", mt: 0.5 }}>{m.copyNote}</Box>
                                 )}
+                                <HandoverLine m={m} />
                               </TableCell>
                             </TableRow>
                           )}
@@ -438,7 +521,57 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
                 </Table>
               </Box>
             )}
+            {(() => {
+              const copied = d.mailboxes.filter((m) => m.status === "created" && m.copiedAt).length;
+              const why = config.data?.dryRun ? "Dry run is on: nothing is put in the mailboxes" : copied === 0 ? "Copy the mail first" : "";
+              return (
+                <Box sx={{ mt: 1.5 }}>
+                  <Typography variant="body2" color="text.secondary">
+                    After a domain switched, each of its mailboxes gets one message with its contacts, calendars and signatures from cPanel as files, and how to import
+                    them. Mailboxes without any get no message.
+                  </Typography>
+                  <Stack direction="row" useFlexGap sx={{ gap: 1, flexWrap: "wrap", mt: 1 }}>
+                    <Button size="small" variant="outlined" onClick={() => setPreview("handover")}>
+                      Preview contacts message
+                    </Button>
+                    <Tooltip title={why}>
+                      <span>
+                        <Button size="small" variant="outlined" disabled={!!why || handover.isPending} onClick={() => setConfirmHandover(true)}>
+                          Put it in the mailboxes now
+                        </Button>
+                      </span>
+                    </Tooltip>
+                  </Stack>
+                </Box>
+              );
+            })()}
           </Section>
+
+          <Dialog open={confirmHandover} onClose={() => setConfirmHandover(false)} maxWidth="sm">
+            <DialogTitle>Put the contacts message in the mailboxes now?</DialogTitle>
+            <DialogContent>
+              <Typography variant="body2" sx={{ mb: 1.5 }}>
+                Each copied mailbox of {d.job.domain} gets one message in its inbox on the new mail server, with its contacts, calendars and signatures from
+                cPanel as files and how to import them. This normally happens by itself after the switch.
+              </Typography>
+              <Typography variant="body2">
+                Mailboxes that already have it, or have nothing to bring along, are skipped. Customers see it as soon as they use the new mailbox; before the
+                switch that is usually not yet.
+              </Typography>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => setConfirmHandover(false)}>Cancel</Button>
+              <Button
+                variant="contained"
+                onClick={() => {
+                  setConfirmHandover(false);
+                  handover.mutate(d.job.id);
+                }}
+              >
+                Put it in now
+              </Button>
+            </DialogActions>
+          </Dialog>
 
           {d.forwarders.length > 0 && (
             <Section title="Forwarders" count={d.forwarders.length}>
@@ -528,33 +661,93 @@ export function MailAccountDrawer({ id, onClose, onOpenJob }: { id: number | nul
             </Section>
           )}
           <MailPreviewDialog id={d.job.id} mail={preview} onClose={() => setPreview(null)} />
-          <Dialog open={confirmUndo} onClose={() => setConfirmUndo(false)} maxWidth="xs" fullWidth>
-            <DialogTitle>Undo the mail switch?</DialogTitle>
+          <Dialog open={confirmStop} onClose={() => setConfirmStop(false)} maxWidth="xs" fullWidth>
+            <DialogTitle>{["PLANNED", "WAITING"].includes(d.move.phase) ? "Stop this mail move?" : "Stop waiting for the customer?"}</DialogTitle>
             <DialogContent>
               <Typography sx={{ mb: 1 }}>
-                The mail records of the domains on Xenius DNS go back to what they were before the switch, and cPanel delivers their mail locally again.
+                {["PLANNED", "WAITING"].includes(d.move.phase)
+                  ? "Nothing switches on the planned date: the mail stays on cPanel. The customer got the announcement; tell them the move does not happen."
+                  : "The domains whose MX the customer has not changed stay on cPanel: no more reminders, checks or nightly copies for them. Domains that switched carry on."}
               </Typography>
               <Typography color="text.secondary">
-                Mail delivered to the new server since the switch stays there. Domains on the customer's own DNS only get cPanel's routing back: their MX is theirs to
-                change.
+                No mail goes to the customer. Plan the move again to restart it; they then get the records again.
               </Typography>
             </DialogContent>
             <DialogActions>
-              <Button onClick={() => setConfirmUndo(false)}>Cancel</Button>
+              <Button onClick={() => setConfirmStop(false)}>Cancel</Button>
+              <Button
+                variant="contained"
+                onClick={() => {
+                  stopWaiting.mutate(d.job.id);
+                  setConfirmStop(false);
+                }}
+              >
+                Stop
+              </Button>
+            </DialogActions>
+          </Dialog>
+
+          <Dialog open={confirmRevert} onClose={() => setConfirmRevert(false)} maxWidth="sm" fullWidth>
+            <DialogTitle>Revert this account's mail to cPanel?</DialogTitle>
+            <DialogContent>
+              <Box component="ul" sx={{ m: 0, mb: 1.5, pl: 2.5, typography: "body2", "& li": { mb: 0.5 } }}>
+                <li>Domains on Xenius DNS get their mail records back as they were before the switch.</li>
+                <li>Domains on the customer's own DNS: the customer changes their MX back; until then their mail keeps arriving in CP4.</li>
+                <li>cPanel delivers the domains' mail locally again. Domains still waited for are stopped.</li>
+                <li>
+                  The mailboxes in CP4 stay as they are. Mail that arrived there since the switch is copied back to cPanel now and over the next days, without
+                  deleting anything in CP4.
+                </li>
+              </Box>
+              <FormControlLabel
+                control={<Checkbox checked={notifyCustomer} onChange={(e) => setNotifyCustomer(e.target.checked)} />}
+                label={
+                  <Typography variant="body2">Mail the customer: their mail is back, which server their mail apps use, and for own DNS the records to set back</Typography>
+                }
+              />
+              <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                The move can be planned again once the MX of every domain points away from CP4: planning first copies back what is left.
+              </Typography>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={() => setPreview("reverted")}>Preview mail</Button>
+              <Button onClick={() => setConfirmRevert(false)}>Cancel</Button>
               <Button
                 color="error"
                 variant="contained"
                 onClick={() => {
-                  undo.mutate(d.job.id);
-                  setConfirmUndo(false);
+                  revert.mutate({ id: d.job.id, notify: notifyCustomer });
+                  setConfirmRevert(false);
                 }}
               >
-                Undo switch
+                Revert to cPanel
               </Button>
             </DialogActions>
           </Dialog>
         </>
       )}
     </Drawer>
+  );
+}
+
+/** Where the copy back of a reverted domain is: hourly while its MX still points at the new servers, then five copies. */
+function BackCopyLine({ s }: { s: MailSwitch }) {
+  const failed = s.backNote.startsWith("copy back failed");
+  let line: string;
+  if (s.backCopies >= 5) line = "mail copied back in full";
+  else if (!s.mxBackAt) line = "MX still points at the new servers: mail is copied back every hour until the customer changes it back";
+  else line = `copy back ${s.backCopies}/5 (mail no longer arrives in CP4 since ${fmtDate(s.mxBackAt)})`;
+  return (
+    <>
+      <Typography variant="caption" sx={{ display: "block", color: !s.mxBackAt && s.backCopies < 5 ? "warning.main" : "text.secondary" }}>
+        {line}
+      </Typography>
+      {s.backNote && (
+        <Typography variant="caption" sx={{ display: "block", color: failed ? "error.main" : "text.secondary" }}>
+          {s.backCopyAt ? `${fmtDate(s.backCopyAt)}: ` : ""}
+          {s.backNote}
+        </Typography>
+      )}
+    </>
   );
 }

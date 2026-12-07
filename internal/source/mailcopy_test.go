@@ -55,7 +55,8 @@ func TestMailCopyCommand(t *testing.T) {
 		"rsync -a --delete --partial --stats --chmod=D700,F600",
 		"--exclude='dovecot.index*'", "--exclude='maildirsize'",
 		"--bwlimit=5000", "--chown='vmail:vmail'", "--rsync-path='sudo -n rsync'",
-		"UserKnownHostsFile=~/.ssh/cpmigrate_mail_known_hosts", `"$src" 'root@mail-box1.test.be:/data/vmail/mb01055/'`,
+		"UserKnownHostsFile=~/.ssh/cpmigrate_mail_known_hosts", `./ 'root@mail-box1.test.be:/data/vmail/mb01055/'`,
+		"--no-links --no-devices --no-specials", `cd -P "$src"`,
 		`ssh -i /root/.ssh/cpmigrate_mail -o IdentitiesOnly=yes`,
 		`if [ "$rc" -eq 24 ]; then rc=0; fi`,
 	} {
@@ -249,6 +250,92 @@ awk 'NR==FNR { b=$0; sub(/:2,.*$/, "", b); have[b]=1; next }
 	}
 }
 
+func TestMailCopyBackCommand(t *testing.T) {
+	c := testCopy()
+	if _, err := MailCopyBackCommand(c, -1); err == nil {
+		t.Error("a negative time was accepted")
+	}
+	cmd, err := MailCopyBackCommand(c, 1764672000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("sh", "-n", "-c", cmd).CombinedOutput(); err != nil {
+		t.Fatalf("shell syntax: %v %s\n%s", err, out, cmd)
+	}
+	for _, bad := range []string{"--delete", "--chown", "dovecot-uidlist", "--exclude"} {
+		if strings.Contains(cmd, bad) {
+			t.Errorf("the copy back must not use %s:\n%s", bad, cmd)
+		}
+	}
+	for _, want := range []string{
+		`-newerct @1764672000`, `*cpmigrate-handover-*`, // listed on the mail server, without the handover message
+		`--files-from="$want"`, `--no-links`, `'root@mail-box1.test.be:/data/vmail/mb01055/' "$in/"`, // fetched into the staging folder
+		`chown -R "$u:" "$in"`, `runuser -u "$u" -- sh -c`, // written by the account, not root
+		`cd -P "$src"`, // maildirGuard
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("command lacks %q:\n%s", want, cmd)
+		}
+	}
+	if all, _ := MailCopyBackCommand(c, 0); strings.Contains(all, "-newerct") {
+		t.Error("since 0 must list every message")
+	}
+	if found, copied := ParseCopyBack("noise\n#new\t5\n#copied\t4\n"); found != 5 || copied != 4 {
+		t.Errorf("ParseCopyBack = %d, %d", found, copied)
+	}
+}
+
+// The copy back on real files: only messages cPanel lacks (by name without
+// flags), only Maildir message paths, never over an existing file.
+func TestCopyBackSelection(t *testing.T) {
+	dir := t.TempDir()
+	staged, cpanel := filepath.Join(dir, "in"), filepath.Join(dir, "cpanel")
+	put := func(root, p, body string) {
+		f := filepath.Join(root, p)
+		_ = os.MkdirAll(filepath.Dir(f), 0o755)
+		_ = os.WriteFile(f, []byte(body), 0o600)
+	}
+	// The base names cPanel has, and what the mail server listed.
+	have := "1.A,S=1:2,S\n2.B,S=1:2,S\n"
+	listed := strings.Join([]string{
+		"cur/1.A,S=1:2,RS",               // read on the mail server: cPanel has it
+		"new/3.C,S=1",                    // arrived after the switch: copy back
+		".Archief/cur/4.D,S=1:2,S",       // in a folder made on the mail server: copy back
+		".Sent/cur/2.B,S=1:2,S",          // the same on both sides
+		"dovecot-uidlist", "tmp/5.E,S=1", // Dovecot's own, not delivered: never
+		"../../etc/cur/x", "cur/../../x", ".Sent/../cur/y", "..x/cur/z", "/cur/x", // out of the Maildir: never
+	}, "\n") + "\n"
+	_ = os.WriteFile(filepath.Join(dir, "have"), []byte(have), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "new"), []byte(listed), 0o600)
+	awk := exec.Command("awk", `NR==FNR { b=$0; sub(/:2,.*$/, "", b); have[b]=1; next }
+     !/`+copyBackPath+`/ { next }
+     { n=split($0, p, "/"); b=p[n]; sub(/:2,.*$/, "", b); if (!(b in have)) print }`, filepath.Join(dir, "have"), filepath.Join(dir, "new"))
+	out, err := awk.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "new/3.C,S=1\n.Archief/cur/4.D,S=1:2,S\n"
+	if string(out) != want {
+		t.Fatalf("selected:\n%s", out)
+	}
+	// What rsync fetched, and a message that reached cPanel meanwhile.
+	put(staged, "new/3.C,S=1", "server")
+	put(staged, ".Archief/cur/4.D,S=1:2,S", "x")
+	put(cpanel, "new/3.C,S=1", "cpanel")
+	cmd := exec.Command("sh", "-c", copyBackIn, "sh", cpanel)
+	cmd.Dir, cmd.Stdin = staged, strings.NewReader(want+"new/6.F,S=1\n") // 6 vanished during the fetch
+	got, err := cmd.Output()
+	if err != nil || !strings.Contains(string(got), "#copied\t1") {
+		t.Fatalf("copy in: %v %q", err, got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(cpanel, "new/3.C,S=1")); string(b) != "cpanel" {
+		t.Error("an existing file on cPanel was overwritten")
+	}
+	if b, _ := os.ReadFile(filepath.Join(cpanel, ".Archief/cur/4.D,S=1:2,S")); string(b) != "x" {
+		t.Error("the message in a new folder was not copied back")
+	}
+}
+
 func TestMailRouting(t *testing.T) {
 	if cmd, err := SetMailRoutingCommand("exuser", "example.be", "remote"); err != nil || cmd != "uapi --user='exuser' --output=json Email set_always_accept domain='example.be' mxcheck=remote" {
 		t.Errorf("set: %q %v", cmd, err)
@@ -264,6 +351,14 @@ func TestMailRouting(t *testing.T) {
 	}
 	if _, err := ParseMailRouting(`{"result":{"status":0,"errors":["denied"]}}`); err == nil {
 		t.Error("a refusal was accepted")
+	}
+	// set_always_accept answers with one object (web8, December 2026).
+	set := `{"apiversion":3,"module":"Email","func":"set_always_accept","result":{"metadata":{},"messages":null,"status":1,"warnings":null,"errors":null,"data":{"status":1,"mxcheck":"remote","secondary":0,"remote":1,"statusmsg":"Set Always Accept Status to: remote","detected":"remote","checkmx":{"warnings":[],"local":0,"detected":"remote","remote":1,"mxcheck":"remote","changed":1},"local":0}}}`
+	if got, err := ParseMailRouting(set); err != nil || got != "remote" {
+		t.Errorf("set_always_accept: %q %v", got, err)
+	}
+	if got, err := ParseMailRouting(`{"result":{"status":1,"errors":null,"data":null}}`); err != nil || got != "" {
+		t.Errorf("no data: %q %v", got, err)
 	}
 }
 
@@ -312,5 +407,45 @@ func TestMailServerJump(t *testing.T) {
 		if x.Check() == nil {
 			t.Errorf("accepted %+v", x)
 		}
+	}
+}
+
+// The guard before every copy and count, on real folders: a Maildir that
+// is the account's own passes; one that leads elsewhere through a symlink
+// is refused, and so is a symlinked mail folder.
+func TestMaildirGuard(t *testing.T) {
+	if out, err := exec.Command("stat", "--version").CombinedOutput(); err != nil || !strings.Contains(string(out), "GNU") {
+		t.Skip("needs GNU stat")
+	}
+	me, err := exec.Command("id", "-un").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	home, other := filepath.Join(dir, "home"), filepath.Join(dir, "other")
+	for _, d := range []string{home + "/mail/example.be/info/cur", other + "/mail/x.be/boss/cur", dir + "/home2/mail/y.be"} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Symlink(other+"/mail/x.be/boss", home+"/mail/example.be/steal")
+	_ = os.Symlink(home+"/mail/example.be/info", home+"/mail/example.be/alias") // inside its own mail: fine
+	_ = os.Symlink(other+"/mail", dir+"/home2/mail/link")
+	run := func(home, src string) (string, error) {
+		script := "u=" + strings.TrimSpace(string(me)) + "\nhome=" + home + "\nsrc=" + src + "\n" + maildirGuard + "pwd\n"
+		out, err := exec.Command("sh", "-c", script).CombinedOutput()
+		return strings.TrimSpace(string(out)), err
+	}
+	if out, err := run(home, home+"/mail/example.be/info/"); err != nil || !strings.HasSuffix(out, "/mail/example.be/info") {
+		t.Errorf("own Maildir: %v %s", err, out)
+	}
+	if out, err := run(home, home+"/mail/example.be/alias/"); err != nil {
+		t.Errorf("a symlink within the account's own mail folder: %v %s", err, out)
+	}
+	if out, err := run(home, home+"/mail/example.be/steal/"); err == nil || !strings.Contains(out, "refused") {
+		t.Errorf("a symlink to another account's Maildir was followed: %s", out)
+	}
+	if out, err := run(dir+"/home2", dir+"/home2/mail/link/x.be/boss/"); err == nil || !strings.Contains(out, "refused") {
+		t.Errorf("a symlinked folder on the way was followed: %s", out)
 	}
 }

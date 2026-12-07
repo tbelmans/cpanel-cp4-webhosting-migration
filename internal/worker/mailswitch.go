@@ -31,14 +31,16 @@ import (
 //   - Xenius nameservers: cpmigrate sets the mail records in CP4 (MX, SPF,
 //     autodiscover, DKIM, mail host names), after a snapshot for Undo;
 //   - other nameservers: the customer gets the records to set ("action
-//     needed", with a help desk ticket, a reminder after three days), and
-//     the MX watch notices when they did.
+//     needed", with a help desk ticket, reminders after 3, 7 and 14 days,
+//     an operator alert after 21), and the MX watch notices when they did
+//     (mailwatch.go).
 //   - At each domain's switch cPanel stops delivering its mail locally, and
 //     catch-up copies take over what still arrives on cPanel: right away,
 //     after 1 h, 6 h, 24 h and 72 h. A switched domain is never mirrored
 //     again (that would delete mail delivered to the new server).
-//   - Once every domain switched and was caught up once, the customer gets
-//     the new settings ("moved"); after the last catch-up the move is done.
+//   - Once a domain switched and was caught up once, the customer gets the
+//     new settings for it ("moved"); after every domain's last catch-up the
+//     move is done. An operator can stop waiting for a customer's records.
 //
 // Every step looks before it acts, so a tick can run again after a stop.
 
@@ -46,7 +48,6 @@ const (
 	mailScheduleEvery = time.Minute
 	finalCopyMaxAge   = 3 * time.Hour  // the last mirror before the switch
 	hashFileLead      = 24 * time.Hour // the hash file is written this long before the date
-	reminderAfter     = 72 * time.Hour
 	// mirrorWhileWaiting is how often the domains that wait for the
 	// customer's DNS are mirrored.
 	mirrorWhileWaiting = 24 * time.Hour
@@ -76,7 +77,7 @@ func (w *Worker) RunMailSchedule(ctx context.Context) {
 }
 
 func (w *Worker) mailScheduleTick(ctx context.Context) {
-	ids, err := w.st.MailMovesIn(store.MovePlanned, store.MoveWaiting, store.MoveWaitingDNS, store.MoveCatchingUp)
+	ids, err := w.st.MailMovesIn(store.MovePlanned, store.MoveWaiting, store.MoveWaitingDNS, store.MoveCatchingUp, store.MoveRolledBack)
 	if err != nil {
 		log.Printf("mail move: %v", err)
 		return
@@ -109,6 +110,10 @@ func (w *Worker) stepMailMove(ctx context.Context, job *store.Job, now time.Time
 		if now.Before(*mv.PlannedAt) {
 			return
 		}
+		if webBusy[job.Status] {
+			w.waitMove(job, mv, "the website migration of this account is in a step: the switch waits for it (both change the DNS zone)", lg)
+			return
+		}
 		if why := w.moveBlocked(job, mv); why != "" {
 			w.waitMove(job, mv, why, lg)
 			return
@@ -116,6 +121,8 @@ func (w *Worker) stepMailMove(ctx context.Context, job *store.Job, now time.Time
 		w.startSwitch(ctx, job, mv, now, lg)
 	case store.MoveWaitingDNS, store.MoveCatchingUp:
 		w.followSwitch(ctx, job, mv, now, lg)
+	case store.MoveRolledBack:
+		w.followRevert(ctx, job, mv, now, lg)
 	}
 }
 
@@ -133,12 +140,16 @@ func (w *Worker) waitMove(job *store.Job, mv store.MailMove, why string, lg mail
 // before the move, so it can be loaded on the mail server in time.
 func (w *Worker) prepareHashFile(ctx context.Context, job *store.Job, planned time.Time, lg mailLog) {
 	hf, ok, err := w.st.HashFileOf(job.SourceServer)
-	if err != nil || (ok && hf.Error == "" && !hf.At.Before(planned.Add(-hashFileLead))) {
+	checked := hf.CheckedAt
+	if checked.IsZero() {
+		checked = hf.At
+	}
+	if err != nil || (ok && hf.Error == "" && !checked.Before(planned.Add(-hashFileLead))) {
 		return
 	}
 	if h, err := w.WriteHashFile(ctx, job.SourceServer); err != nil {
 		lg.Warn("hash file of %s for the mail move: %v", job.SourceServer, err)
-	} else {
+	} else if h.At.After(hf.At) {
 		lg.Info("hash file of %s written for the mail move (%d mailboxes): have it loaded on the mail server, then confirm on the Mail page", job.SourceServer, h.Count)
 	}
 }
@@ -162,6 +173,17 @@ func (w *Worker) moveBlocked(job *store.Job, mv store.MailMove) string {
 	mj, err := w.st.GetMailJob(job.ID)
 	if err != nil {
 		return err.Error()
+	}
+	// Part 1 again shortly before the switch: mailboxes added or removed on
+	// cPanel since, changed forwarders. The last copy then includes them.
+	switch {
+	case mj.Status == store.MailQueued || mj.Status == store.MailProvisioning:
+		return "the mailboxes are being checked again on cPanel before the switch"
+	case mv.PlannedAt != nil && (mj.FinishedAt == nil || mj.FinishedAt.Before(mv.PlannedAt.Add(-hashFileLead))):
+		if _, err := w.st.QueueMail([]int{job.ID}); err != nil {
+			return "queue the check of the mailboxes: " + err.Error()
+		}
+		return "the mailboxes are checked again on cPanel before the switch (new or removed mailboxes, forwarders)"
 	}
 	switch {
 	case mj.CopyStatus == store.CopyQueued || mj.CopyStatus == store.CopyRunning:
@@ -223,9 +245,11 @@ func (w *Worker) startSwitch(ctx context.Context, job *store.Job, mv store.MailM
 		}
 	}
 	if len(own) > 0 && mv.ActionMailAt == nil {
+		// A failure does not hold the move back: domains switched above need
+		// their catch-ups. The mail is tried again every hour, with an alert.
+		tryDue(fmt.Sprintf("%d:action", job.ID), now, retryMailEvery)
 		if err := w.sendDNSAction(ctx, job, own, false, lg); err != nil {
-			w.waitMove(job, mv, "the mail with the records to set could not be sent: "+err.Error(), lg)
-			return
+			lg.Error("the mail with the records to set could not be sent: %v (tried again every hour)", err)
 		}
 	}
 	_ = w.st.MarkMailMove(job.ID, "switched_at", now)
@@ -235,6 +259,9 @@ func (w *Worker) startSwitch(ctx context.Context, job *store.Job, mv store.MailM
 	}
 	_ = w.st.SetMailPhase(job.ID, phase, "")
 	lg.Info("mail move started: %s", map[string]string{store.MoveCatchingUp: "every domain switched", store.MoveWaitingDNS: "waiting for the customer to change the records"}[phase])
+	if fresh, err := w.st.GetMailMove(job.ID); err == nil {
+		mv = fresh
+	}
 	w.followSwitch(ctx, job, mv, now, lg)
 }
 
@@ -278,7 +305,8 @@ func (w *Worker) mailSwitches(ctx context.Context, job *store.Job) ([]store.Mail
 }
 
 // followSwitch watches the customer's DNS, runs the catch-up copies, sends
-// the reminder and the "moved" mail, and ends the move.
+// the reminders and the "moved" mails, keeps the operator's alert, and
+// ends the move. Domains an operator stopped waiting for are left out.
 func (w *Worker) followSwitch(ctx context.Context, job *store.Job, mv store.MailMove, now time.Time, lg mailLog) {
 	sws, err := w.st.MailSwitches(job.ID)
 	if err != nil {
@@ -288,58 +316,104 @@ func (w *Worker) followSwitch(ctx context.Context, job *store.Job, mv store.Mail
 	if !ok {
 		return
 	}
+	cp4Addrs := w.newMXAddrs(ctx)
+	cpAddrs := w.cpanelAddrs(ctx, src, job.SourceServer)
+	var alerts []string
 	var waiting []store.MailSwitch
-	mxIPs := w.mailMXAddrs(ctx)
 	for i := range sws {
 		sw := &sws[i]
-		if sw.SwitchedAt == nil && !sw.XeniusDNS && w.mxPointsAt(ctx, sw.Domain, mxIPs) {
-			lg.Info("the MX of %s points at the new mail servers: the customer changed the records", sw.Domain)
-			if err := w.routeRemote(ctx, job, src, sw, lg); err != nil {
-				lg.Warn("%s: %v", sw.Domain, err)
-			}
-			t := now
-			sw.SwitchedAt, sw.MXSeenAt, sw.CopiedBefore = &t, &t, mv.LastCopyAt
-			_ = w.st.SaveMailSwitch(*sw)
+		if sw.StoppedAt != nil || (sw.UndoneAt != nil && sw.SwitchedAt == nil) {
+			// Stopped, or reverted to cPanel (an Undo does not switch again).
+			continue
 		}
 		if sw.SwitchedAt == nil {
-			waiting = append(waiting, *sw)
-			continue
+			if sw.XeniusDNS {
+				// Switched by startSwitch; one left over (it failed there, or
+				// its nameservers changed back) is tried again every hour.
+				if tryDue(fmt.Sprintf("%d:switch:%s", job.ID, sw.Domain), now, retryMailEvery) {
+					if err := w.switchMailDNS(ctx, job, src, sw, lg); err != nil {
+						sw.Note = clipMsg(err.Error(), 300)
+						_ = w.st.SaveMailSwitch(*sw)
+					}
+				}
+				if sw.SwitchedAt == nil {
+					alerts = append(alerts, fmt.Sprintf("%s is on Xenius DNS but its switch failed: %s (tried again every hour)", sw.Domain, sw.Note))
+					continue
+				}
+			} else {
+				w.checkNameservers(ctx, job, src, sw, now, lg)
+			}
+			if sw.SwitchedAt == nil {
+				st := w.watchMX(ctx, sw, cp4Addrs, cpAddrs, now, lg)
+				if !st.switched() {
+					waiting = append(waiting, *sw)
+					if st == mxShared {
+						alerts = append(alerts, fmt.Sprintf("the MX of %s %s: mail goes partly to the old server. Ask the customer to remove the old MX record", sw.Domain, mxStateText[st]))
+					}
+					continue
+				}
+				lg.Info("the MX of %s %s: the customer changed the records", sw.Domain, mxStateText[st])
+				t := now
+				sw.SwitchedAt, sw.MXSeenAt, sw.CopiedBefore, sw.Note = &t, &t, mv.LastCopyAt, ""
+				_ = w.st.SaveMailSwitch(*sw)
+			}
+		}
+		if a := w.ensureRouted(ctx, job, src, sw, now, lg); a != "" {
+			alerts = append(alerts, a)
+		}
+		if a := w.ensureProxy(ctx, job, sw, now, lg); a != "" {
+			alerts = append(alerts, a)
+		}
+		if !sw.XeniusDNS {
+			// The customer's MX stays theirs to change: watched until the
+			// move is done.
+			if sw.MXCheckedAt == nil || now.Sub(*sw.MXCheckedAt) >= mxWatchEvery {
+				w.watchMX(ctx, sw, cp4Addrs, cpAddrs, now, lg)
+			}
+			switch st := mxState(sw.MXState); {
+			case st == mxCP4Backup:
+				alerts = append(alerts, fmt.Sprintf("the MX of %s still lists the old cPanel server as a backup: ask the customer to remove it", sw.Domain))
+			case st != mxUnknown && !st.switched():
+				alerts = append(alerts, fmt.Sprintf("the MX of %s %s since its switch: its mail may bounce. Ask the customer to set the records again, or undo the switch", sw.Domain, mxStateText[st]))
+			}
+			if a := w.checkSPF(ctx, job, sw, now, lg); a != "" {
+				alerts = append(alerts, a)
+			}
 		}
 		w.catchUpDomain(ctx, job, mv, sw, now, lg)
 	}
 	if len(waiting) > 0 {
-		// While the customer has not switched, a mirror copy every night keeps
-		// the new mailboxes close, so the catch-up after the switch is small.
-		// The copy leaves the mailboxes of switched domains alone.
-		if mv.LastCopyAt == nil || now.Sub(*mv.LastCopyAt) >= mirrorWhileWaiting {
-			if mj, err := w.st.GetMailJob(job.ID); err == nil && mj.CopyStatus != store.CopyQueued && mj.CopyStatus != store.CopyRunning {
-				if n, err := w.st.QueueCopy([]int{job.ID}); err == nil && n > 0 {
-					lg.Info("mirror copy queued for the domains still waiting for the customer's DNS")
+		alerts = append(alerts, w.whileWaiting(ctx, job, mv, waiting, now, lg)...)
+	}
+
+	// The new settings, per group of domains switched and caught up once.
+	moved, active, done := moveProgress(sws)
+	if len(moved) > 0 && tryDue(fmt.Sprintf("%d:moved", job.ID), now, retryMailEvery) {
+		if err := w.sendMoved(job, moved, lg); err != nil {
+			lg.Warn("the mail with the new settings for %s was not sent: %v (tried again every hour)", strings.Join(moved, ", "), err)
+		} else {
+			t := now
+			for i := range sws {
+				if slices.Contains(moved, sws[i].Domain) {
+					sws[i].MovedMailAt = &t
+					_ = w.st.SaveMailSwitch(sws[i])
 				}
 			}
 		}
-		if mv.ActionMailAt != nil && mv.ReminderAt == nil && now.Sub(*mv.ActionMailAt) >= reminderAfter {
-			if err := w.sendDNSAction(ctx, job, waiting, true, lg); err != nil {
-				lg.Warn("reminder not sent: %v", err)
-			}
-		}
-		return
 	}
-	if mv.Phase == store.MoveWaitingDNS {
-		_ = w.st.SetMailPhase(job.ID, store.MoveCatchingUp, "")
+	if a := w.notInCP4(job, sws); a != "" {
+		alerts = append(alerts, a)
 	}
-	minDone := len(catchUpAt)
-	for _, sw := range sws {
-		minDone = min(minDone, sw.CatchUps)
-	}
-	if minDone >= 1 && mv.MovedMailAt == nil {
-		if err := w.sendMoved(job, lg); err != nil {
-			lg.Warn("the mail with the new settings was not sent: %v", err)
-		}
-	}
-	if minDone >= len(catchUpAt) {
+	w.storeAlerts(job, mv, alerts, lg)
+
+	switch {
+	case active > 0 && done == active:
 		_ = w.st.SetMailPhase(job.ID, store.MoveMoved, "")
 		lg.Info("mail move done: every domain switched and caught up")
+	case len(waiting) == 0 && mv.Phase == store.MoveWaitingDNS:
+		_ = w.st.SetMailPhase(job.ID, store.MoveCatchingUp, "")
+	case len(waiting) > 0 && mv.Phase == store.MoveCatchingUp:
+		_ = w.st.SetMailPhase(job.ID, store.MoveWaitingDNS, "")
 	}
 }
 
@@ -403,6 +477,10 @@ func (w *Worker) catchUpDomain(ctx context.Context, job *store.Job, mv store.Mai
 	}
 	_ = w.st.SetCatchUps(job.ID, sw.CatchUps, note)
 	lg.Info("%s", note)
+	// The domain's mail now arrives on the mail server: its mailboxes get
+	// their contacts, calendars and signatures (failed ones again at the
+	// next catch-up).
+	w.handOver(ctx, job, src, map[string]bool{sw.Domain: true}, lg)
 }
 
 // ---- the DNS switch ----------------------------------------------------------
@@ -435,10 +513,12 @@ func dot(host string) string { return strings.TrimSuffix(host, ".") + "." }
 // planMailRecords works out the switch of one zone: what to delete,
 // update and create so that its mail goes to CP4. current is the zone now,
 // published the mail records CP4 put in the zone when it was linked (their
-// DKIM keys are kept), spf the merged SPF record. Records the switch does
-// not own are left alone, and so are a domain's own DKIM keys of other
-// senders and an existing DMARC record.
-func planMailRecords(cfg config.MailDNS, current, published []cp4.Record, spf string) (del, upd, add []cp4.Record) {
+// DKIM keys are kept), spf the merged SPF record, proxy the mail proxy
+// mail. points at ("" without the proxy: then at cfg.ClientHost like
+// imap., smtp. and pop.). Records the switch does not own are left alone,
+// and so are a domain's own DKIM keys of other senders and an existing
+// DMARC record.
+func planMailRecords(cfg config.MailDNS, current, published []cp4.Record, spf, proxy string) (del, upd, add []cp4.Record) {
 	want := []cp4.Record{}
 	for _, mx := range cfg.MX {
 		want = append(want, cp4.Record{Type: "MX", Content: dot(mx.Host), Priority: mx.Priority})
@@ -448,7 +528,11 @@ func planMailRecords(cfg config.MailDNS, current, published []cp4.Record, spf st
 		cp4.Record{Type: "CNAME", Name: "autoconfig", Content: dot(cfg.Autodiscover)},
 	)
 	for _, n := range []string{"mail", "imap", "smtp", "pop", "pop3"} {
-		want = append(want, cp4.Record{Type: "CNAME", Name: n, Content: dot(cfg.ClientHost)})
+		target := cfg.ClientHost
+		if n == "mail" && proxy != "" {
+			target = proxy
+		}
+		want = append(want, cp4.Record{Type: "CNAME", Name: n, Content: dot(target)})
 	}
 	if h := webmailHost(cfg.WebmailURL); h != "" {
 		want = append(want, cp4.Record{Type: "CNAME", Name: "webmail", Content: dot(h)})
@@ -556,7 +640,7 @@ func (w *Worker) switchMailDNS(ctx context.Context, job *store.Job, src remote.H
 	if len(sw.CP4Records) > 0 {
 		_ = json.Unmarshal(sw.CP4Records, &published)
 	}
-	del, upd, add := planMailRecords(w.cfg.Migration.MailDNS, current, published, merged.Record)
+	del, upd, add := planMailRecords(w.cfg.Migration.MailDNS, current, published, merged.Record, w.proxyHost())
 	for _, r := range del {
 		if err := w.cp4.DeleteRecord(ctx, zone.ID, r.ID); err != nil {
 			return fmt.Errorf("remove %s: %w", describeRecord(r), err)
@@ -573,10 +657,12 @@ func (w *Worker) switchMailDNS(ctx context.Context, job *store.Job, src remote.H
 		}
 	}
 	lg.Info("mail records of %s switched to CP4: %d removed, %d changed, %d added (SPF: %s)", sw.Domain, len(del), len(upd), len(add), merged.Record)
-	if err := w.routeRemote(ctx, job, src, sw, lg); err != nil {
-		lg.Warn("%s: %v", sw.Domain, err)
-	}
 	t := time.Now()
+	if err := w.routeRemote(ctx, job, src, sw, lg); err != nil {
+		lg.Warn("%s: %v (tried again every 5 minutes)", sw.Domain, err) // ensureRouted
+	} else {
+		sw.RoutedAt = &t
+	}
 	sw.SwitchedAt, sw.Note, sw.UndoneAt = &t, "", nil
 	if mv, err := w.st.GetMailMove(job.ID); err == nil {
 		sw.CopiedBefore = mv.LastCopyAt
@@ -643,82 +729,6 @@ func (w *Worker) mailMXAddrs(ctx context.Context) []string {
 		out = append(out, resolve(ctx, mx.Host, w.cfg.Migration.Resolvers)...)
 	}
 	return out
-}
-
-// mxPointsAt reports whether a domain's best MX resolves to one of addrs.
-func (w *Worker) mxPointsAt(ctx context.Context, domain string, addrs []string) bool {
-	if len(addrs) == 0 {
-		return false
-	}
-	records, _, err := lookupMX(ctx, domain, w.cfg.Migration.Resolvers)
-	if err != nil || len(records) == 0 {
-		return false
-	}
-	for _, host := range bestMX(records, domain) {
-		for _, a := range resolve(ctx, host, w.cfg.Migration.Resolvers) {
-			if slices.Contains(addrs, a) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// UndoMailSwitch puts an account's mail records and cPanel's routing back
-// as they were before the switch. Mail delivered to the new server in the
-// meantime stays there.
-func (w *Worker) UndoMailSwitch(ctx context.Context, id int) error {
-	job, err := w.st.Get(id)
-	if err != nil {
-		return err
-	}
-	lg := &jobLog{st: w.st, job: job, step: store.StepMail}
-	src, ok := w.cpanelHost(job.SourceServer)
-	if !ok {
-		return fmt.Errorf("the cPanel server %s is not configured", job.SourceServer)
-	}
-	sws, err := w.st.MailSwitches(id)
-	if err != nil {
-		return err
-	}
-	var problems []string
-	for i := range sws {
-		sw := &sws[i]
-		if sw.SwitchedAt == nil {
-			continue
-		}
-		if sw.XeniusDNS && len(sw.Snapshot) > 0 {
-			if err := w.restoreMailRecords(ctx, sw); err != nil {
-				problems = append(problems, fmt.Sprintf("%s: %v", sw.Domain, err))
-				continue
-			}
-			lg.Info("mail records of %s put back as they were before the switch", sw.Domain)
-		} else if !sw.XeniusDNS {
-			lg.Warn("%s uses the customer's own nameservers: its MX is theirs to change back", sw.Domain)
-		}
-		if routing := sw.RoutingBefore; routing != "" {
-			cmd, err := source.SetMailRoutingCommand(job.CPanelUser, sw.Domain, routing)
-			if err == nil {
-				var out string
-				if out, err = src.Run(ctx, cmd); err == nil {
-					_, err = source.ParseMailRouting(out)
-				}
-			}
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("%s: cPanel routing: %v", sw.Domain, err))
-			} else {
-				lg.Info("cPanel delivers mail for %s as before (%s)", sw.Domain, routing)
-			}
-		}
-		t := time.Now()
-		sw.SwitchedAt, sw.MXSeenAt, sw.UndoneAt, sw.CatchUps, sw.Snapshot = nil, nil, &t, 0, nil
-		_ = w.st.SaveMailSwitch(*sw)
-	}
-	if len(problems) > 0 {
-		return fmt.Errorf("%s", strings.Join(problems, "; "))
-	}
-	lg.Warn("mail switch undone: mail delivered to the new server since the switch stays there")
-	return w.st.ResetMailMove(id)
 }
 
 // restoreMailRecords makes the records the switch owns what they were in
@@ -816,6 +826,12 @@ func (w *Worker) PlanMail(ctx context.Context, ids []int, at time.Time) (planned
 			problems[id] = err.Error()
 			continue
 		}
+		if revertBlocks(sws) != "" {
+			if err := w.finishCopyBack(ctx, job); err != nil {
+				problems[id] = err.Error()
+				continue
+			}
+		}
 		ok, err := w.st.PlanMailMove(id, at)
 		if err != nil {
 			problems[id] = err.Error()
@@ -860,8 +876,9 @@ func (w *Worker) MailAnnouncement(job *store.Job, sws []store.MailSwitch, at tim
 			own = append(own, s.Domain)
 		}
 	}
+	md := w.cfg.Migration.MailDNS
 	return mail.MailAnnounce{To: job.ClientEmail, ClientName: job.ClientName, Language: job.ClientLanguage,
-		Domains: domains, Date: at.Local(), OwnDNS: own}.Render()
+		Domains: domains, Date: at.Local(), OwnDNS: own, ClientHost: md.ClientHost, WebmailURL: md.WebmailURL}.Render()
 }
 
 func (w *Worker) sendAnnouncement(job *store.Job, sws []store.MailSwitch, at time.Time, lg mailLog) error {
@@ -894,6 +911,12 @@ func (w *Worker) MailDNSActionMail(ctx context.Context, job *store.Job, sws []st
 			mail.MailRecord{Type: "SRV", Name: "_autodiscover._tcp." + s.Domain, Value: "0 5 443 " + md.Autodiscover},
 			mail.MailRecord{Type: "CNAME", Name: "autoconfig." + s.Domain, Value: md.Autodiscover},
 		)
+		// Mail apps set up with mail.<domain> keep working through the mail
+		// proxy once that name points at it (only when it exists).
+		if proxy := w.proxyHost(); proxy != "" && len(resolve(ctx, "mail."+s.Domain, w.cfg.Migration.Resolvers)) > 0 {
+			d.Records = append(d.Records, mail.MailRecord{Type: "CNAME", Name: "mail." + s.Domain, Value: proxy})
+		}
+
 		var published []cp4.Record
 		if len(s.CP4Records) > 0 {
 			_ = json.Unmarshal(s.CP4Records, &published)
@@ -906,7 +929,11 @@ func (w *Worker) MailDNSActionMail(ctx context.Context, job *store.Job, sws []st
 		doms = append(doms, d)
 	}
 	sort.Slice(doms, func(i, j int) bool { return doms[i].Domain < doms[j].Domain })
-	return mail.MailDNSAction{To: job.ClientEmail, ClientName: job.ClientName, Language: job.ClientLanguage, Domains: doms, Reminder: reminder}.Render()
+	var sentOn time.Time
+	if mv, err := w.st.GetMailMove(job.ID); err == nil && mv.ActionMailAt != nil {
+		sentOn = mv.ActionMailAt.Local()
+	}
+	return mail.MailDNSAction{To: job.ClientEmail, ClientName: job.ClientName, Language: job.ClientLanguage, Domains: doms, Reminder: reminder, SentOn: sentOn}.Render()
 }
 
 // currentSPF is a domain's SPF record as the world sees it now.
@@ -946,44 +973,50 @@ func (w *Worker) sendDNSAction(ctx context.Context, job *store.Job, sws []store.
 			_ = w.st.SetMailTicket(job.ID, tk.ID, tk.Number)
 		}
 	}
-	what := "mail with the records to set"
-	col := "action_mail_at"
 	if reminder {
-		what, col = "reminder of the records to set", "reminder_at"
+		if _, err := w.send(job, m, fmt.Sprintf("reminder %d of the records to set", mv.Reminders+1), lg); err != nil {
+			return err
+		}
+		return w.st.CountReminder(job.ID, time.Now())
 	}
-	if _, err := w.send(job, m, what, lg); err != nil {
+	if _, err := w.send(job, m, "mail with the records to set", lg); err != nil {
 		return err
 	}
-	return w.st.MarkMailMove(job.ID, col, time.Now())
+	return w.st.MarkMailMove(job.ID, "action_mail_at", time.Now())
 }
 
-// MovedMail renders the mail with the new settings.
-func (w *Worker) MovedMail(job *store.Job) (mail.Message, error) {
+// MovedMail renders the mail with the new settings for these domains (all
+// of the account's when domains is empty).
+func (w *Worker) MovedMail(job *store.Job, domains []string) (mail.Message, error) {
 	boxes, err := w.st.Mailboxes(job.ID)
 	if err != nil {
 		return mail.Message{}, err
 	}
-	sws, err := w.st.MailSwitches(job.ID)
-	if err != nil {
-		return mail.Message{}, err
-	}
-	var logins []mail.MailboxLogin
-	for _, b := range boxes {
-		if b.Status == store.ItemCreated && b.CP4Username != "" {
-			logins = append(logins, mail.MailboxLogin{Address: b.Address, Login: b.CP4Username})
+	if len(domains) == 0 {
+		sws, err := w.st.MailSwitches(job.ID)
+		if err != nil {
+			return mail.Message{}, err
+		}
+		for _, s := range sws {
+			if s.StoppedAt == nil {
+				domains = append(domains, s.Domain)
+			}
 		}
 	}
-	var domains []string
-	for _, s := range sws {
-		domains = append(domains, s.Domain)
+	// The mailboxes in CP4 of those domains; each logs in with its address.
+	var moved []string
+	for _, b := range boxes {
+		if b.Status == store.ItemCreated && slices.Contains(domains, b.Domain) {
+			moved = append(moved, b.Address)
+		}
 	}
 	md := w.cfg.Migration.MailDNS
 	return mail.MailMoved{To: job.ClientEmail, ClientName: job.ClientName, Language: job.ClientLanguage, Domains: domains,
-		Mailboxes: logins, ClientHost: md.ClientHost, WebmailURL: md.WebmailURL}.Render()
+		Mailboxes: moved, ClientHost: md.ClientHost, WebmailURL: md.WebmailURL}.Render()
 }
 
-func (w *Worker) sendMoved(job *store.Job, lg mailLog) error {
-	m, err := w.MovedMail(job)
+func (w *Worker) sendMoved(job *store.Job, domains []string, lg mailLog) error {
+	m, err := w.MovedMail(job, domains)
 	if err != nil {
 		return err
 	}
@@ -1006,7 +1039,7 @@ func (w *Worker) RemindMail(ctx context.Context, id int) error {
 	}
 	var waiting []store.MailSwitch
 	for _, s := range sws {
-		if s.SwitchedAt == nil && !s.XeniusDNS {
+		if s.SwitchedAt == nil && !s.XeniusDNS && s.StoppedAt == nil {
 			waiting = append(waiting, s)
 		}
 	}
@@ -1018,7 +1051,14 @@ func (w *Worker) RemindMail(ctx context.Context, id int) error {
 
 // SwitchMailNow moves an account's planned date to now: the schedule
 // switches it at its next round (after the same checks).
-func (w *Worker) SwitchMailNow(id int) error {
+func (w *Worker) SwitchMailNow(ctx context.Context, id int) error {
+	job, err := w.st.Get(id)
+	if err != nil {
+		return err
+	}
+	if err := w.finishCopyBack(ctx, job); err != nil {
+		return err
+	}
 	ok, err := w.st.PlanMailMove(id, time.Now().Add(-time.Second))
 	if err != nil {
 		return err

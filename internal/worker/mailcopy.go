@@ -157,15 +157,25 @@ func (w *Worker) copyMail(ctx context.Context, job *store.Job) (status, errMsg s
 		}
 	}
 
-	var nFailed, nDiffer, nDone int
+	mxCheck := w.mxChecker(ctx, src, job.SourceServer)
+	var nFailed, nDiffer, nDone, nGone, nSkipped int
 	for i := range boxes {
 		b := &boxes[i]
+		// Looked at again before each mailbox: a domain that switched since
+		// the copy started must not be mirrored (see mirrorSkip).
+		if why := w.mirrorSkip(job, b.Domain, mxCheck); why != "" {
+			lg.Info("copy: %s skipped: %s", b.Address, why)
+			nSkipped++
+			continue
+		}
 		res := w.copyMailbox(ctx, job, src, hosts[b.CP4MailgroupID], b, lg)
 		switch res {
 		case store.CopyDone:
 			nDone++
 		case store.CopyDiffers:
 			nDiffer++
+		case copyGone:
+			nGone++
 		default:
 			nFailed++
 		}
@@ -173,8 +183,10 @@ func (w *Worker) copyMail(ctx context.Context, job *store.Job) (status, errMsg s
 			return failed("stopped: %v", ctx.Err())
 		}
 	}
-	if nFailed == 0 {
-		// The catch-up copies after the switch take what arrived since this start.
+	if nFailed == 0 && nSkipped == 0 {
+		// The catch-up copies after the switch take what arrived since this
+		// start. Not after a skipped mailbox: its catch-up must start from
+		// the copy before, or what arrived in between is never taken.
 		_ = w.st.MarkMailMove(job.ID, "last_copy_at", started)
 	}
 	switch {
@@ -230,6 +242,12 @@ func (w *Worker) copyMailbox(ctx context.Context, job *store.Job, src remote.Hos
 	}
 	start := time.Now()
 	out, err := src.Run(ctx, cmd)
+	if err != nil && strings.Contains(err.Error(), "no Maildir at") {
+		note := "its Maildir is gone on cPanel (the mailbox was removed there): it is not copied again"
+		lg.Warn("copy: %s: %s", b.Address, note)
+		_ = w.st.SetMailboxGone(job.ID, b.Address, note)
+		return copyGone
+	}
 	if err != nil {
 		lg.Warn("copy: %s → %s:%s: %v", b.Address, host, c.Dest, err)
 		return save(store.CopyFailed, "rsync: "+clipMsg(err.Error(), 600))
@@ -265,6 +283,40 @@ func (w *Worker) copyMailbox(ctx context.Context, job *store.Job, src remote.Hos
 	note := strings.Join(diffs, "; ")
 	lg.Warn("copy: %s differs: %s", b.Address, note)
 	return save(store.CopyDiffers, note)
+}
+
+// copyGone is copyMailbox's result for a mailbox whose Maildir is gone on
+// cPanel: not a failure, the mailbox was removed there.
+const copyGone = "gone"
+
+// mxChecker looks a domain's MX state up, at most once a minute per domain
+// during one copy.
+func (w *Worker) mxChecker(ctx context.Context, src remote.Host, server string) func(string) mxState {
+	type seen struct {
+		st mxState
+		at time.Time
+	}
+	memo := map[string]seen{}
+	return func(domain string) mxState {
+		if s, ok := memo[domain]; ok && time.Since(s.at) < time.Minute {
+			return s.st
+		}
+		st := w.mxStateOf(ctx, domain, w.newMXAddrs(ctx), w.cpanelAddrs(ctx, src, server))
+		memo[domain] = seen{st, time.Now()}
+		return st
+	}
+}
+
+// mirrorSkip says why a mailbox must not be mirrored now ("" when it may):
+// its domain switched to CP4 since the copy started, or its customer just
+// pointed the MX at the new servers. A mirror deletes on the mail server
+// what is not on cPanel, which would take mail that arrived there.
+func (w *Worker) mirrorSkip(job *store.Job, domain string, mxCheck func(string) mxState) string {
+	sws, err := w.st.MailSwitches(job.ID)
+	if err != nil {
+		return "read the mail switch: " + err.Error()
+	}
+	return skipReason(sws, domain, mxCheck)
 }
 
 func clipMsg(s string, n int) string {

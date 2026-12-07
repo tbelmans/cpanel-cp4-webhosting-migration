@@ -263,6 +263,9 @@ type Migration struct {
 	// MailDNS are the records a mail domain gets when its mail moves to
 	// CP4, and the settings customers are told to use.
 	MailDNS MailDNS `json:"mail_dns"`
+	// MailProxy keeps mail apps set up with mail.<domain> working after
+	// the mail move (see MailProxy).
+	MailProxy MailProxy `json:"mail_proxy"`
 
 	Discovery struct {
 		// Query lists the accounts to migrate. It must return the columns
@@ -426,6 +429,13 @@ func Load(path string) (*Config, error) {
 	if m.MailDNS.WebmailURL == "" {
 		m.MailDNS.WebmailURL = "https://webmail.xenius.be"
 	}
+	if m.MailProxy.APIURL == "" {
+		m.MailProxy.APIURL = "https://mailproxy1.xenius.be/api/v1"
+	}
+	if m.MailProxy.Host == "" {
+		m.MailProxy.Host = "mailproxy.xenius.be"
+	}
+	m.MailProxy.Host = NormalizeHost(m.MailProxy.Host)
 	if m.MailTarget.User == "" {
 		m.MailTarget.User = "root"
 	}
@@ -527,6 +537,26 @@ type MailDNS struct {
 	// WebmailURL is shown to customers (default https://webmail.xenius.be).
 	WebmailURL string `json:"webmail_url"`
 }
+
+// MailProxy is Xenius' mail proxy: it answers for mail.<domain> with a
+// certificate of that name and passes IMAP, POP3 and SMTP on to the new
+// mail servers, so mail apps set up with mail.<domain> keep working after
+// the move. At a domain's switch mail.<domain> becomes a CNAME to Host and
+// is provisioned through the API. Without a token it is not used:
+// mail.<domain> then becomes a CNAME to MailDNS.ClientHost.
+type MailProxy struct {
+	// APIURL is the provisioning API (default
+	// https://mailproxy1.xenius.be/api/v1). It only accepts calls from
+	// allowlisted addresses.
+	APIURL string `json:"api_url"`
+	// Token is the API's bearer token: a secret, like the CP4 token.
+	Token string `json:"token"`
+	// Host is what mail.<domain> points at (default mailproxy.xenius.be).
+	Host string `json:"host"`
+}
+
+// Enabled reports whether the proxy is used.
+func (p MailProxy) Enabled() bool { return p.Token != "" && p.Host != "" && p.APIURL != "" }
 
 // MXHost is one MX target.
 type MXHost struct {

@@ -51,6 +51,11 @@
       "client_host": "mail.xenius.be",
       "webmail_url": "https://webmail.xenius.be"
     },
+    "mail_proxy": {
+      "api_url": "https://mailproxy1.xenius.be/api/v1",
+      "token": "",
+      "host": "mailproxy.xenius.be"
+    },
     "mail_target": {
       "user": "root",
       "port": 22,

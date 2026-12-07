@@ -42,6 +42,7 @@ func (w *Worker) MigratedMail(job *store.Job, to, lang string) (mail.Message, st
 	m, err := mail.Migrated{
 		To: to, ClientName: job.ClientName, Domain: job.Domain,
 		PanelURL: w.cfg.Migration.CustomerPanelURL, Language: lang,
+		MailMove: w.MailMoveOf(job.ID, job.Domain),
 	}.Render()
 	return m, to, lang, err
 }

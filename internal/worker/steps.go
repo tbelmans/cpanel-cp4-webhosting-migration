@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -957,6 +958,18 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
 		return errStop
 	}
+	if note, err := w.noCP4Zone(ctx, job); err != nil {
+		return err
+	} else if note != "" {
+		// Xenius nameservers that serve a zone outside CP4 (the legacy
+		// DNS): the step cannot change it, so it waits for an operator
+		// like an external domain. The DNS watch notices the change.
+		job.Target.Report.AddFollowUp(note)
+		lg.Warn("%s", note)
+		job.Status = store.DNSManualRequired
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		return errStop
+	}
 	if !w.AutoDNS() {
 		job.Status = store.Verified
 		lg.Info("automatic DNS cutover is off; waiting for an operator")
@@ -969,6 +982,51 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 	job.Status = store.DNSUpdated
 	job.CompletedAt = &now
 	return nil
+}
+
+// DNSNotOnTarget lists the job's host names (the domain, and www when the
+// site has it) that do not resolve to the CP4 server alone, as "name →
+// addresses", asking the domain's own nameservers when they are known: an
+// operator's "DNS updated" is checked against it.
+func (w *Worker) DNSNotOnTarget(ctx context.Context, job *store.Job) []string {
+	servers := w.cfg.Migration.Resolvers
+	if len(job.Nameservers) > 0 {
+		servers = nil
+		for _, n := range job.Nameservers {
+			servers = append(servers, net.JoinHostPort(strings.TrimSuffix(n, "."), "53"))
+		}
+	}
+	ips := w.targetIPs(ctx, job)
+	var bad []string
+	for _, h := range w.hostnames(job, []string{job.Domain}) {
+		if pointsAt(ctx, h, servers, ips) {
+			continue
+		}
+		got := strings.Join(resolve(ctx, h, servers), ", ")
+		if got == "" {
+			got = "no address"
+		}
+		bad = append(bad, h+" → "+got)
+	}
+	return bad
+}
+
+// noCP4Zone says what an operator has to do when the job's domain is on
+// Xenius nameservers but has no zone in CP4 ("" when it has one, or points
+// elsewhere and is not switched anyway).
+func (w *Worker) noCP4Zone(ctx context.Context, job *store.Job) (string, error) {
+	if _, away := w.elsewhere(ctx, job, job.Domain); away {
+		return "", nil
+	}
+	_, _, err := w.findZone(ctx, job.Domain)
+	switch {
+	case errors.Is(err, errNoZone):
+		return fmt.Sprintf("%s is on Xenius nameservers (%s) but its zone is not in CP4, so DNS cannot be updated from here: point %s at %s where the zone lives, then mark DNS updated (the DNS watch also notices the change)",
+			job.Domain, strings.Join(job.Nameservers, ", "), strings.Join(w.hostnames(job, []string{job.Domain}), " and "), job.TargetServerIP), nil
+	case err != nil:
+		return "", err
+	}
+	return "", nil
 }
 
 // cutover points the account's domains at the target server in CP4: the
@@ -1359,20 +1417,13 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 	for _, n := range names {
 		moving = append(moving, fqdn(n, full, false))
 	}
-	if oldIP != "" {
-		for _, c := range keepMail(records, full, sub, oldIP, moving, ttl) {
-			switch {
-			case c.Old != nil && c.New != nil:
-				err = w.cp4.UpdateRecord(ctx, zone.ID, *c.New)
-			case c.Old != nil:
-				err = w.cp4.DeleteRecord(ctx, zone.ID, c.Old.ID)
-			default:
-				err = w.cp4.CreateRecord(ctx, zone.ID, *c.New)
-			}
-			if err != nil {
-				return fmt.Errorf("keep mail on the cPanel server (%s): %w", c.Why, err)
-			}
-			lg.Info("mail: %s", c.Why)
+	switch {
+	case sub == "" && w.mailSwitched(job.ID, full):
+		// Its mail moved to CP4 already: the mail move owns those records.
+		lg.Info("mail of %s already moved to CP4: its mail records are left as they are", full)
+	case oldIP != "":
+		if err := w.applyRecordChanges(ctx, zone.ID, keepMail(records, full, sub, oldIP, moving, ttl), lg); err != nil {
+			return err
 		}
 		if records, err = w.cp4.Records(ctx, zone.ID); err != nil {
 			return err
@@ -1475,8 +1526,11 @@ func (w *Worker) findZone(ctx context.Context, domain string) (*cp4.Domain, stri
 			return d, strings.Join(labels[:i], "."), nil
 		}
 	}
-	return nil, "", fail(store.CodeDNS, "no CP4 DNS zone found for %s", domain)
+	return nil, "", fail(store.CodeDNS, "no CP4 DNS zone found for %s: %w", domain, errNoZone)
 }
+
+// errNoZone: a domain has no zone in CP4 (findZone).
+var errNoZone = errors.New("its zone is not in CP4")
 
 func joinName(a, b string) string {
 	if b == "" {

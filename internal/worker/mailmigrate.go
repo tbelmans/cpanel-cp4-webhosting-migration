@@ -817,6 +817,11 @@ func (w *Worker) HashFilePath(server string) (string, error) {
 // of its accounts that is in CP4 and still on cPanel, "address:hash" with
 // the hash as cPanel has it now. Locked and empty hashes are left out. The
 // file is replaced in one step and only the cpmigrate user can read it.
+//
+// It is only replaced when its content changed (a new or removed mailbox,
+// a changed password): compared with the file in memory, never stored or
+// logged. Otherwise only its check time moves, so an operator's
+// confirmation that it is loaded stays valid.
 func (w *Worker) WriteHashFile(ctx context.Context, server string) (store.HashFile, error) {
 	hashFileMu.Lock()
 	defer hashFileMu.Unlock()
@@ -851,13 +856,32 @@ func (w *Worker) WriteHashFile(ctx context.Context, server string) (store.HashFi
 		hashes, _ := source.ParseMailHashes(out)
 		content, hf.Count, hf.LeftOut = hashFileContent(entries, hashes)
 	}
-	if err := writeSecretFile(path, content); err != nil {
+	prev, hadPrev, err := w.st.HashFileOf(server)
+	if err != nil {
+		hadPrev = false
+	}
+	hf, err = replaceHashFile(path, content, hf, prev, hadPrev)
+	if err != nil {
 		return fail(err)
 	}
 	if err := w.st.SetHashFile(server, hf); err != nil {
 		log.Printf("mail: record the hash file of %s: %v", server, err)
 	}
 	return hf, nil
+}
+
+// replaceHashFile writes content to path unless the file there holds it
+// already (and prev, what is stored about it, is a good write): then only
+// the check time moves. It returns what to store about the file.
+func replaceHashFile(path, content string, hf, prev store.HashFile, hadPrev bool) (store.HashFile, error) {
+	hf.CheckedAt = hf.At
+	if hadPrev && prev.Error == "" && !prev.At.IsZero() {
+		if old, err := os.ReadFile(path); err == nil && string(old) == content {
+			prev.CheckedAt, prev.Count, prev.LeftOut = hf.At, hf.Count, hf.LeftOut
+			return prev, nil
+		}
+	}
+	return hf, writeSecretFile(path, content)
 }
 
 // hashFileContent is the hash file: one "address:hash" line per entry that

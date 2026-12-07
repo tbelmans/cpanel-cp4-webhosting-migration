@@ -40,6 +40,8 @@ import {
   useMailSSH,
   useMailSSHCheck,
   PHASE,
+  OVERDUE_DAYS,
+  daysWaiting,
   useHashLoaded,
   useMailPlan,
 } from "./mailMigration";
@@ -69,8 +71,8 @@ const canCreate = (a: MailAccount) => a.hasOrg && !MAIL_BUSY.includes(a.mailStat
 /** The account has mailboxes in CP4 to copy mail into: parts 2 and 3. */
 const canCopy = (a: MailAccount) => a.created > 0 && !COPY_BUSY.includes(a.copyStatus);
 
-/** The website's side of an account, in a few words. */
-function WebsiteCell({ a, onOpenJob }: { a: MailAccount; onOpenJob: (id: number) => void }) {
+/** The website's side of an account, in a few words. Only shown: the mail section does not lead to webhosting. */
+function WebsiteCell({ a }: { a: MailAccount }) {
   if (a.removedReason) {
     return (
       <Tooltip title={`Off the website list: ${a.removedReason}`}>
@@ -81,24 +83,11 @@ function WebsiteCell({ a, onOpenJob }: { a: MailAccount; onOpenJob: (id: number)
     );
   }
   return (
-    <Box
-      component="span"
-      role="link"
-      tabIndex={0}
-      onClick={(e) => {
-        e.stopPropagation();
-        onOpenJob(a.jobId);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.stopPropagation();
-          onOpenJob(a.jobId);
-        }
-      }}
-      title="Open the website migration"
-    >
-      <StatusBadge status={a.jobStatus} />
-    </Box>
+    <Tooltip title="Where the website migration of this account is">
+      <span>
+        <StatusBadge status={a.jobStatus} />
+      </span>
+    </Tooltip>
   );
 }
 
@@ -166,7 +155,9 @@ function HashFilePanel({ server }: { server: string }) {
             ? "Not written yet. It is written after each account whose mailboxes were created."
             : `${f.count} mailbox${f.count === 1 ? "" : "es"} in it` +
               (f.leftOut ? `, ${f.leftOut} left out (suspended or no password on cPanel)` : "") +
-              `. Written ${fmtShortDate(f.at)}.`}
+              `. Written ${fmtShortDate(f.at)}` +
+              (f.checkedAt && f.checkedAt !== f.at ? `, unchanged at the last check ${fmtShortDate(f.checkedAt)} (it is only rewritten when a password or mailbox changes)` : "") +
+              "."}
         </Typography>
         {f?.path && (
           <Typography variant="caption" color="text.secondary" sx={{ ...mono, display: "block", overflowWrap: "anywhere" }}>
@@ -212,7 +203,7 @@ function HashFilePanel({ server }: { server: string }) {
  * The accounts of one server with mail on it, and part 1 of their mail
  * migration: tick accounts and create their mailboxes and forwarders in CP4.
  */
-export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob: (id: number) => void }) {
+export function MailAccounts({ server }: { server: string }) {
   const accounts = useMailAccounts(server);
   const provision = useMailProvision();
   const copy = useMailCopy();
@@ -225,15 +216,21 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
   const [confirm, setConfirm] = useState<"create" | "copy" | "plan" | null>(null);
   const [search, setSearch] = useState("");
   const [todoOnly, setTodoOnly] = useState(false);
+  const [waitingOnly, setWaitingOnly] = useState(false);
 
+  const all = accounts.data?.accounts ?? [];
+  const waiting = all.filter((a) => a.phase === "WAITING_DNS");
+  const overdue = waiting.filter((a) => (daysWaiting(a.phase, a.actionMailAt) ?? 0) >= OVERDUE_DAYS);
+  const alerting = all.filter((a) => a.alert);
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (accounts.data?.accounts ?? []).filter(
       (a) =>
         (!todoOnly || a.mailStatus !== "MAIL_PROVISIONED") &&
+        (!waitingOnly || a.phase === "WAITING_DNS" || !!a.alert) &&
         (!q || a.domain.toLowerCase().includes(q) || a.cpanelUser.toLowerCase().includes(q) || a.mailDomains.some((d) => d.includes(q))),
     );
-  }, [accounts.data, search, todoOnly]);
+  }, [accounts.data, search, todoOnly, waitingOnly]);
   const tickable = rows.filter((a) => !blocked(a));
   const chosen = tickable.filter((a) => picked.has(a.jobId));
   const allTicked = tickable.length > 0 && chosen.length === tickable.length;
@@ -269,6 +266,10 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
             slotProps={{ htmlInput: { "aria-label": "Search account or mail domain" } }}
           />
           <FormControlLabel control={<Switch checked={todoOnly} onChange={(e) => setTodoOnly(e.target.checked)} />} label="Not in CP4 yet" />
+          <FormControlLabel
+            control={<Switch checked={waitingOnly} onChange={(e) => setWaitingOnly(e.target.checked)} />}
+            label={`Waiting for customer DNS or needs a look${waiting.length + alerting.length ? ` (${new Set([...waiting, ...alerting]).size})` : ""}`}
+          />
         </Stack>
         <Stack direction="row" useFlexGap sx={{ gap: 1.5, flexWrap: "wrap" }}>
           <Button variant="contained" disabled={forCreate.length === 0 || provision.isPending} onClick={() => setConfirm("create")}>
@@ -292,6 +293,15 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
       </Stack>
 
       {accounts.isError && <Alert severity="error">Could not load the accounts: {(accounts.error as Error).message}</Alert>}
+      {(waiting.length > 0 || alerting.length > 0) && (
+        <Alert severity={overdue.length > 0 || alerting.length > 0 ? "warning" : "info"} sx={{ mb: 1.5 }}>
+          {waiting.length > 0 &&
+            `${waiting.length} account${waiting.length === 1 ? " waits" : "s wait"} for the customer to change their MX` +
+              (overdue.length > 0 ? `; ${overdue.length} for ${OVERDUE_DAYS} days or more: call them, or stop waiting in the account's panel` : "") +
+              ". "}
+          {alerting.length > 0 && `${alerting.length} account${alerting.length === 1 ? " needs" : "s need"} a look (see its panel).`}
+        </Alert>
+      )}
 
       <TableContainer component={Paper} variant="outlined">
         <Table size="small" sx={{ "& td, & th": { py: 1 } }}>
@@ -342,7 +352,7 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
                     </Typography>
                   </TableCell>
                   <TableCell>
-                    <WebsiteCell a={a} onOpenJob={onOpenJob} />
+                    <WebsiteCell a={a} />
                   </TableCell>
                   <TableCell sx={{ fontSize: 13, overflowWrap: "anywhere", maxWidth: 260 }}>{a.mailDomains.join(", ")}</TableCell>
                   <TableCell align="right" sx={num}>
@@ -374,7 +384,21 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
                               {fmtDate(a.plannedAt)}
                             </Typography>
                           )}
+                          {(() => {
+                            const days = daysWaiting(a.phase, a.actionMailAt);
+                            if (days === null) return null;
+                            return (
+                              <Typography variant="caption" sx={{ display: "block", color: days >= OVERDUE_DAYS ? "error.main" : "text.secondary", fontWeight: days >= OVERDUE_DAYS ? 600 : 400 }}>
+                                {days} day{days === 1 ? "" : "s"} waiting, {a.reminders} reminder{a.reminders === 1 ? "" : "s"}
+                              </Typography>
+                            );
+                          })()}
                         </Box>
+                      </Tooltip>
+                    )}
+                    {a.alert && (
+                      <Tooltip title={<Box sx={{ whiteSpace: "pre-line" }}>{a.alert}</Box>}>
+                        <Chip size="small" color="error" variant="outlined" label="Needs a look" sx={{ mt: 0.75 }} />
                       </Tooltip>
                     )}
                   </TableCell>
@@ -384,7 +408,7 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
             {rows.length === 0 && (
               <TableRow>
                 <TableCell colSpan={7} sx={{ color: "text.secondary" }}>
-                  {accounts.isLoading ? "Loading…" : search || todoOnly ? "No account matches." : "No account on this server has mail here. Scan the server first."}
+                  {accounts.isLoading ? "Loading…" : search || todoOnly || waitingOnly ? "No account matches." : "No account on this server has mail here. Scan the server first."}
                 </TableCell>
               </TableRow>
             )}
@@ -472,7 +496,7 @@ export function MailAccounts({ server, onOpenJob }: { server: string; onOpenJob:
         </DialogActions>
       </Dialog>
 
-      <MailAccountDrawer id={open} onClose={() => setOpen(null)} onOpenJob={onOpenJob} />
+      <MailAccountDrawer id={open} onClose={() => setOpen(null)} />
     </Box>
   );
 }

@@ -83,7 +83,7 @@ func keys(rs []cp4.Record) []string {
 func TestPlanMailRecords(t *testing.T) {
 	spf := "v=spf1 +a +mx include:_spf.xenius.be ~all"
 	zone := cpanelZone()
-	del, upd, add := planMailRecords(testMailDNS(), zone, cp4Published(), spf)
+	del, upd, add := planMailRecords(testMailDNS(), zone, cp4Published(), spf, "")
 	after := apply(zone, del, upd, add)
 	got := strings.Join(keys(after), "\n")
 	for _, want := range []string{
@@ -111,7 +111,7 @@ func TestPlanMailRecords(t *testing.T) {
 		t.Errorf("the SPF record must be updated in place: %+v", upd)
 	}
 	// A second switch changes nothing.
-	if d, u, a := planMailRecords(testMailDNS(), after, cp4Published(), spf); len(d)+len(u)+len(a) != 0 {
+	if d, u, a := planMailRecords(testMailDNS(), after, cp4Published(), spf, ""); len(d)+len(u)+len(a) != 0 {
 		t.Errorf("not idempotent: del %v upd %v add %v", d, u, a)
 	}
 
@@ -136,7 +136,7 @@ func TestPlanMailRecords(t *testing.T) {
 
 func TestPlanMailRecordsKeepsDMARCAndAddsSPF(t *testing.T) {
 	zone := []cp4.Record{{ID: 1, Type: "TXT", Name: "_dmarc", Content: "v=DMARC1; p=reject;"}, {ID: 2, Type: "MX", Content: "mail.example.be.", Priority: 0}}
-	del, upd, add := planMailRecords(testMailDNS(), zone, cp4Published(), "v=spf1 a mx include:_spf.xenius.be ?all")
+	del, upd, add := planMailRecords(testMailDNS(), zone, cp4Published(), "v=spf1 a mx include:_spf.xenius.be ?all", "")
 	after := strings.Join(keys(apply(zone, del, upd, add)), "\n")
 	if !strings.Contains(after, "TXT|_dmarc|v=DMARC1; p=reject;|0") || strings.Contains(after, "p=none") {
 		t.Errorf("the customer's DMARC must stay:\n%s", after)
@@ -172,6 +172,27 @@ func TestSwitchOwns(t *testing.T) {
 	} {
 		if switchOwns(c.r) != c.want {
 			t.Errorf("switchOwns(%+v) = %v", c.r, !c.want)
+		}
+	}
+}
+
+// With the mail proxy, mail. points at it; imap., smtp. and pop. stay on
+// the client host.
+func TestPlanMailRecordsWithProxy(t *testing.T) {
+	_, _, add := planMailRecords(testMailDNS(), nil, nil, "v=spf1 a mx include:_spf.xenius.be ?all", "mailproxy.xenius.be")
+	got := map[string]string{}
+	for _, r := range add {
+		if r.Type == "CNAME" {
+			got[r.Name] = r.Content
+		}
+	}
+	if got["mail"] != "mailproxy.xenius.be." || got["imap"] != dot(testMailDNS().ClientHost) || got["smtp"] != dot(testMailDNS().ClientHost) {
+		t.Errorf("CNAMEs with the proxy: %v", got)
+	}
+	_, _, add = planMailRecords(testMailDNS(), nil, nil, "v=spf1 a mx include:_spf.xenius.be ?all", "")
+	for _, r := range add {
+		if r.Type == "CNAME" && r.Name == "mail" && r.Content != dot(testMailDNS().ClientHost) {
+			t.Errorf("without the proxy mail. goes to the client host: %+v", r)
 		}
 	}
 }

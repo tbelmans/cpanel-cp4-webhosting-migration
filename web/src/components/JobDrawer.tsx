@@ -267,7 +267,7 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
             Run DNS step
           </button>
         )}
-        {(job.status === "DNS_MANUAL_REQUIRED" || job.status === "VERIFIED") && (
+        {(job.status === "DNS_MANUAL_REQUIRED" || job.status === "VERIFIED" || (job.status === "FAILED" && job.nextStep === "DNS")) && (
           <>
             {job.isXeniusNs !== true && <button onClick={() => copyInstructions(job.id)}>Copy DNS instructions</button>}
             <button

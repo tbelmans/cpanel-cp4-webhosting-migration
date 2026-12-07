@@ -412,7 +412,11 @@ func TestHashFile(t *testing.T) {
 	for k := range fields {
 		names = append(names, k)
 	}
-	if len(names) != 3 || !reflect.DeepEqual(map[string]bool{"at": true, "count": true, "leftOut": true}, map[string]bool{names[0]: true, names[1]: true, names[2]: true}) {
+	got := map[string]bool{}
+	for _, n := range names {
+		got[n] = true
+	}
+	if !reflect.DeepEqual(map[string]bool{"at": true, "checkedAt": true, "count": true, "leftOut": true}, got) {
 		t.Errorf("stored hash file fields: %v", names)
 	}
 }

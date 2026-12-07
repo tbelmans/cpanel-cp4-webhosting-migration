@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, ApiError } from "../api";
 import type { Job, RetryStep, Status } from "../types";
 
 /** A worker may be acting on these: such a job cannot be removed. */
@@ -59,7 +59,15 @@ export function useJobActions() {
     onError: fail,
   });
   const dnsDone = useMutation({
-    mutationFn: (id: number) => api.dnsDone(id),
+    mutationFn: async (id: number) => {
+      try {
+        return await api.dnsDone(id);
+      } catch (e) {
+        // The DNS does not point at CP4 (yet): the operator decides.
+        if (e instanceof ApiError && e.status === 428 && confirm(`${e.message}\n\nMark it as updated anyway? The customer gets the "migrated" mail.`)) return api.dnsDone(id, true);
+        throw e;
+      }
+    },
     onSuccess: (r) => done(`${r.job.domain}: marked as DNS updated`)(),
     onError: fail,
   });

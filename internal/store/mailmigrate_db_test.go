@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,8 @@ func TestMailMigrationSQL(t *testing.T) {
 		var id int
 		_ = db.QueryRow(`SELECT id FROM migration_jobs WHERE hosting_id = ?`, hosting).Scan(&id)
 		for _, q := range []string{`DELETE FROM migration_mail_jobs WHERE job_id = ?`, `DELETE FROM migration_mailboxes WHERE job_id = ?`,
-			`DELETE FROM migration_mail_forwarders WHERE job_id = ?`, `DELETE FROM migration_job_events WHERE job_id = ?`} {
+			`DELETE FROM migration_mail_forwarders WHERE job_id = ?`, `DELETE FROM migration_job_events WHERE job_id = ?`,
+			`DELETE FROM migration_mail_switch WHERE job_id = ?`} {
 			_, _ = db.Exec(q, id)
 		}
 		_, _ = db.Exec(`DELETE FROM migration_jobs WHERE hosting_id = ?`, hosting)
@@ -329,6 +331,107 @@ func TestMailMigrationSQL(t *testing.T) {
 	if got, ok, err := st.HashLoaded(server); err != nil || !ok || !got.Equal(loadedAt) {
 		t.Fatalf("HashLoaded = %v, %v, %v", got, ok, err)
 	}
+	// Waiting for a customer's DNS: the watch's columns, reminders, the
+	// alert, stopping and planning again.
+	sws, _ = st.MailSwitches(jobID)
+	sw = sws[0]
+	seen := switched.Add(time.Minute)
+	sw.RoutedAt, sw.MovedMailAt, sw.MXState, sw.MXCheckedAt, sw.NSCheckedAt, sw.SPFMailAt = &seen, &seen, "cp4+cpanel", &seen, &seen, &seen
+	sw.ProxyAt, sw.ProxyNote = &seen, "created"
+	if err := st.SaveMailSwitch(sw); err != nil {
+		t.Fatal(err)
+	}
+	own := MailSwitch{JobID: jobID, Domain: "zz-own.be", Nameservers: []string{"ns1.other.be"}, MXState: "cpanel", MXCheckedAt: &seen}
+	if err := st.SaveMailSwitch(own); err != nil {
+		t.Fatal(err)
+	}
+	byDomain := func() map[string]MailSwitch {
+		sws, err := st.MailSwitches(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]MailSwitch{}
+		for _, s := range sws {
+			m[s.Domain] = s
+		}
+		return m
+	}
+	swm := byDomain()
+	if x, o := swm["zz-test.be"], swm["zz-own.be"]; len(swm) != 2 || x.RoutedAt == nil || x.MovedMailAt == nil || x.MXState != "cp4+cpanel" || x.NSCheckedAt == nil ||
+		x.SPFMailAt == nil || !x.MXCheckedAt.Equal(seen) || x.ProxyAt == nil || x.ProxyNote != "created" || o.SwitchedAt != nil || o.StoppedAt != nil || o.MXState != "cpanel" {
+		t.Fatalf("MailSwitches with the watch's columns = %+v", swm)
+	}
+	if err := st.SetMailPhase(jobID, MoveWaitingDNS, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.MarkMailMove(jobID, "action_mail_at", switched)
+	_ = st.CountReminder(jobID, switched.Add(72*time.Hour))
+	_ = st.CountReminder(jobID, switched.Add(168*time.Hour))
+	_ = st.SetMailAlert(jobID, "overdue: zz-own.be\nsecond line")
+	if mv, err := st.GetMailMove(jobID); err != nil || mv.Reminders != 2 || mv.ReminderAt == nil || !mv.ReminderAt.Equal(switched.Add(168*time.Hour)) || mv.Alert != "overdue: zz-own.be\nsecond line" {
+		t.Fatalf("reminders and alert = %+v, %v", mv, err)
+	}
+	if accts, err := st.MailAccounts(server); err != nil || len(accts) != 1 || accts[0].ActionMailAt == nil || accts[0].Reminders != 2 || accts[0].Alert == "" {
+		t.Fatalf("MailAccounts while waiting = %+v, %v", accts, err)
+	}
+	// One domain switched: stopping leaves the move going for it.
+	if stopped, err := st.StopWaiting(jobID, now); err != nil || len(stopped) != 1 || stopped[0] != "zz-own.be" {
+		t.Fatalf("StopWaiting = %v, %v", stopped, err)
+	}
+	if mv, _ := st.GetMailMove(jobID); mv.Phase != MoveWaitingDNS {
+		t.Fatalf("with a switched domain the move goes on: %+v", mv)
+	}
+	if swm := byDomain(); swm["zz-own.be"].StoppedAt == nil || swm["zz-test.be"].StoppedAt != nil {
+		t.Fatalf("only the waiting domain stops: %+v", swm)
+	}
+	// A partly moved account with a stopped domain can be planned again: the
+	// stopped domain waits again and its reminders start over.
+	_ = st.SetMailPhase(jobID, MoveCatchingUp, "")
+	if ok, err := st.PlanMailMove(jobID, at.Add(48*time.Hour)); err != nil || !ok {
+		t.Fatalf("PlanMailMove after a stop = %v, %v", ok, err)
+	}
+	if mv, _ := st.GetMailMove(jobID); mv.Phase != MovePlanned || mv.Reminders != 0 || mv.ActionMailAt != nil || mv.Alert != "" {
+		t.Fatalf("planned again = %+v", mv)
+	}
+	if swm := byDomain(); swm["zz-own.be"].StoppedAt != nil || swm["zz-test.be"].SwitchedAt == nil {
+		t.Fatalf("after planning again = %+v", swm)
+	}
+	// Nothing switched: stopping stops the move.
+	unswitch := byDomain()["zz-test.be"]
+	unswitch.SwitchedAt = nil
+	_ = st.SaveMailSwitch(unswitch)
+	_ = st.SetMailPhase(jobID, MoveWaitingDNS, "")
+	if stopped, err := st.StopWaiting(jobID, now); err != nil || len(stopped) != 2 {
+		t.Fatalf("StopWaiting without a switch = %v, %v", stopped, err)
+	}
+	if mv, _ := st.GetMailMove(jobID); mv.Phase != MoveStopped {
+		t.Fatalf("nothing switched: the move is stopped, got %+v", mv)
+	}
+	if ok, err := st.PlanMailMove(jobID, at.Add(72*time.Hour)); err != nil || !ok {
+		t.Fatalf("a stopped move can be planned again: %v, %v", ok, err)
+	}
+	// A revert to cPanel: the copy back's columns, ROLLED_BACK, and planning
+	// again clears them.
+	rev := byDomain()["zz-test.be"]
+	rev.UndoneAt, rev.BackCopies, rev.BackCopyAt, rev.BackNote, rev.MXBackAt = &seen, 3, &seen, "12 message(s) copied back to cPanel", &seen
+	if err := st.SaveMailSwitch(rev); err != nil {
+		t.Fatal(err)
+	}
+	if x := byDomain()["zz-test.be"]; x.UndoneAt == nil || x.BackCopies != 3 || x.BackCopyAt == nil || !x.BackCopyAt.Equal(seen) || x.BackNote != rev.BackNote || x.MXBackAt == nil {
+		t.Fatalf("copy back columns = %+v", x)
+	}
+	if err := st.ResetMailMove(jobID); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := st.MailMovesIn(MoveRolledBack); err != nil || !slices.Contains(ids, jobID) {
+		t.Fatalf("MailMovesIn(ROLLED_BACK) = %v, %v", ids, err)
+	}
+	if ok, err := st.PlanMailMove(jobID, at.Add(96*time.Hour)); err != nil || !ok {
+		t.Fatalf("a reverted move can be planned again: %v, %v", ok, err)
+	}
+	if x := byDomain()["zz-test.be"]; x.UndoneAt != nil || x.BackCopies != 0 || x.BackCopyAt != nil || x.BackNote != "" || x.MXBackAt != nil {
+		t.Fatalf("planned again after a revert = %+v", x)
+	}
 	_, _ = db.Exec(`DELETE FROM migration_mail_switch WHERE job_id = ?`, jobID)
 	_, _ = db.Exec(`DELETE FROM migration_settings WHERE name = ?`, hashLoadedKey(server))
 
@@ -341,6 +444,14 @@ func TestMailMigrationSQL(t *testing.T) {
 	}
 	if h, ok, err := st.HashFileOf(server); err != nil || !ok || h.Count != 1 || h.LeftOut != 2 {
 		t.Fatalf("HashFileOf = %+v, %v, %v", h, ok, err)
+	}
+
+	// A mailbox whose Maildir is gone on cPanel is not copied again.
+	if err := st.SetMailboxGone(jobID, "info@zz-test.be", "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if boxes, err := st.Mailboxes(jobID); err != nil || boxes[0].OnCPanel || boxes[0].CopyNote != "gone" {
+		t.Fatalf("after SetMailboxGone = %+v, %v", boxes, err)
 	}
 }
 

@@ -85,12 +85,15 @@ func TestParseMailInventory(t *testing.T) {
 		"old@example.be refuses incoming mail",
 		"Mail filter on domain example.be", "Mail filter on mailbox info@example.be",
 		"list@example.be; CP4 has no mailing lists",
-		"Roundcube) of 1 mailbox(es)",
 		"Autoresponder on sales@example.be, which is not a mailbox",
 	} {
 		if !strings.Contains(needs, w) {
 			t.Errorf("needs-a-person list misses %q:\n%s", w, needs)
 		}
+	}
+	// Roundcube's contacts, calendars and signatures go along (the handover).
+	if strings.Contains(needs, "Roundcube") {
+		t.Errorf("Roundcube data is listed as staying behind:\n%s", needs)
 	}
 	if strings.Contains(needs, "other.be") {
 		t.Errorf("a domain that was not asked for is in the list:\n%s", needs)

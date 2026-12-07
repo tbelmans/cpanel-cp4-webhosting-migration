@@ -93,6 +93,8 @@ export interface Job {
   targetServerIp: string;
   status: Status;
   failedStep: Step;
+  /** The step the job continues with (after a failure: the one that failed). */
+  nextStep: Step | "DONE";
   errorCode: string;
   errorMessage: string;
   nameservers: string[] | null;
@@ -326,7 +328,7 @@ export type MailStatus = "MAIL_PENDING" | "MAIL_QUEUED" | "MAIL_PROVISIONING" | 
 /** A mailbox or forwarder: not in CP4 yet, in CP4, refused or failed, or not taken along. */
 export type MailItemStatus = "pending" | "created" | "failed" | "skipped";
 /** Where an account's mail move is: "" not planned. */
-export type MovePhase = "" | "PLANNED" | "WAITING" | "WAITING_DNS" | "CATCHING_UP" | "MOVED" | "ROLLED_BACK";
+export type MovePhase = "" | "PLANNED" | "WAITING" | "WAITING_DNS" | "CATCHING_UP" | "MOVED" | "ROLLED_BACK" | "STOPPED";
 
 export interface MailMove {
   plannedAt: string | null;
@@ -343,7 +345,14 @@ export interface MailMove {
   movedMailAt: string | null;
   ticketId: number;
   ticketNumber: string;
+  /** Reminders of the records sent (by the schedule or an operator); reminderAt is the last. */
+  reminders: number;
+  /** What an operator should look at now, one line per cause; "" when all is well. */
+  alert: string;
 }
+
+/** Where a domain's MX sends its mail: the new servers (cp4; cp4+cpanel with the old server as a backup), both at once (shared), the old server, elsewhere. */
+export type MXState = "" | "cp4" | "cp4+cpanel" | "shared" | "cpanel" | "elsewhere";
 
 /** One mail domain's switch to CP4. */
 export interface MailSwitch {
@@ -357,12 +366,29 @@ export interface MailSwitch {
   undoneAt: string | null;
   catchUps: number;
   note: string;
+  /** cPanel set to deliver the domain's mail to its MX. */
+  routedAt: string | null;
+  /** An operator stopped waiting for the customer's records: its mail stays on cPanel. */
+  stoppedAt: string | null;
+  /** The "moved" mail with the new settings for this domain. */
+  movedMailAt: string | null;
+  mxState: MXState;
+  mxCheckedAt: string | null;
+  spfMailAt: string | null;
+  /** mail.<domain> on the mail proxy (apps set up with it keep working); proxyNote is what the last try found. */
+  proxyAt: string | null;
+  proxyNote: string;
+  /** After a revert to cPanel (undoneAt): the copies back of what arrived on the mail server since the switch. Hourly while the MX still points at the new servers, then five on the catch-up schedule from mxBackAt. */
+  backCopies: number;
+  backCopyAt: string | null;
+  backNote: string;
+  mxBackAt: string | null;
 }
 
 /** The copy of the mail to the mail server: "" never, then queued, copying, copied (counts match), differs, failed. */
 export type CopyStatus = "" | "queued" | "copying" | "copied" | "differs" | "failed";
 
-/** A hosting account with mail on its cPanel server, for the Accounts view of the Mail page. */
+/** A hosting account with mail on its cPanel server, for the Migrate accounts tab of the Mail section. */
 export interface MailAccount {
   jobId: number;
   domain: string;
@@ -386,6 +412,10 @@ export interface MailAccount {
   plannedAt: string | null;
   phase: MovePhase;
   phaseNote: string;
+  /** When a customer on their own DNS got the records (days waiting count from it), how many reminders followed, and what an operator should look at. */
+  actionMailAt: string | null;
+  reminders: number;
+  alert: string;
   /** Mailboxes in CP4, and mailboxes that failed. */
   created: number;
   failed: number;
@@ -452,6 +482,9 @@ export interface MailboxRow {
   srcBytes: number;
   dstBytes: number;
   copiedAt: string | null;
+  /** The message with its contacts, calendars and signatures from cPanel, put in the mailbox after the switch: when (null until done), and what it held or why it failed. */
+  handoverAt: string | null;
+  handoverNote: string;
 }
 
 export interface ForwarderRow {
@@ -499,6 +532,8 @@ export interface HashFileInfo {
   server: string;
   path: string;
   at: string | null;
+  /** When it was last compared with cPanel; it is only rewritten (at) when a password or mailbox changed. */
+  checkedAt?: string | null;
   count: number;
   /** Mailboxes in CP4 without a usable hash on cPanel (locked, empty). */
   leftOut: number;

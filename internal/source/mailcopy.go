@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -107,19 +108,41 @@ func (m MailServer) ssh() string {
 const sshSetup = `mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
 `
 
-// source is the shell lines that find the mailbox's Maildir on cPanel.
+// maildirGuard runs as root in a folder the customer controls ($src under
+// $home, for account $u), so it does not trust the path: it changes into
+// it, then checks where it really is (inside the account's own mail
+// folder) and who owns it (the account). Everything after it works on the
+// current directory ("."), which a symlink swapped in later cannot move.
+const maildirGuard = `if [ -z "$home" ] || [ ! -d "$src" ]; then echo "no Maildir at $src" >&2; exit 3; fi
+rhome=$(cd -P "$home" && pwd) || exit 3
+cd -P "$src" || exit 3
+here=$(pwd)
+case "$here/" in "$rhome/mail/"*) ;; *) echo "the Maildir $src leads outside the account's mail folder: refused" >&2; exit 3 ;; esac
+if [ "$(stat -c %U .)" != "$u" ]; then echo "the Maildir $src is not the account's own: refused" >&2; exit 3; fi
+`
+
+// source is the shell lines that find the mailbox's Maildir on cPanel and
+// change into it (maildirGuard).
 func (c MailCopy) source() string {
-	return `home=$(getent passwd ` + remote.Quote(c.User) + ` | cut -d: -f6)
+	return `u=` + remote.Quote(c.User) + `
+home=$(getent passwd "$u" | cut -d: -f6)
 src="$home/mail/"` + remote.Quote(c.Domain) + `"/"` + remote.Quote(c.Local) + `"/"
-if [ -z "$home" ] || [ ! -d "$src" ]; then echo "no Maildir at $src" >&2; exit 3; fi
-` + sshSetup
+` + maildirGuard + sshSetup
 }
+
+// rsyncSafe keeps what the customer can put in a Maildir from reaching the
+// mail server as anything but plain files and folders: no symlinks (the
+// mail server's Dovecot would follow them), no devices or special files.
+var rsyncSafe = []string{"--no-links", "--no-devices", "--no-specials"}
 
 // excluded are Dovecot's caches and quota file: the mail server builds its
 // own. dovecot-uidlist, dovecot-uidvalidity*, dovecot-keywords and
 // subscriptions are copied, so mail apps keep their UIDs and flags and do
 // not download everything again.
-var mailCopyExcludes = []string{"dovecot.index*", "dovecot.list.index*", "maildirsize", "dovecot-acl-list"}
+//
+// The handover message (MailDeliverCommand) exists only on the mail
+// server: it is excluded too, so a mirror copy does not delete it.
+var mailCopyExcludes = []string{"dovecot.index*", "dovecot.list.index*", "maildirsize", "dovecot-acl-list", "*" + HandoverMarker + "-*"}
 
 // MailCopyCommand copies one mailbox. rsync is incremental and deletes
 // on the mail server what is gone on cPanel, so it can run again until the
@@ -131,7 +154,7 @@ func MailCopyCommand(c MailCopy) (string, error) {
 	}
 	// The mail server's Dovecot reads the Maildir as its own user: the
 	// files get its owner (Owner) and private modes, as CP4 makes them.
-	args := []string{"rsync", "-a", "--delete", "--partial", "--stats", "--chmod=D700,F600"}
+	args := append([]string{"rsync", "-a", "--delete", "--partial", "--stats", "--chmod=D700,F600"}, rsyncSafe...)
 	for _, e := range mailCopyExcludes {
 		args = append(args, "--exclude="+remote.Quote(e))
 	}
@@ -146,7 +169,7 @@ func MailCopyCommand(c MailCopy) (string, error) {
 	if c.Sudo {
 		args = append(args, `--rsync-path='sudo -n rsync'`)
 	}
-	args = append(args, `-e "`+c.ssh()+`"`, `"$src"`, remote.Quote(c.Login+"@"+c.Host+":"+strings.TrimSuffix(c.Dest, "/")+"/"))
+	args = append(args, `-e "`+c.ssh()+`"`, "./", remote.Quote(c.Login+"@"+c.Host+":"+strings.TrimSuffix(c.Dest, "/")+"/"))
 	return c.source() + `slow=""
 if command -v ionice >/dev/null 2>&1; then slow="ionice -c3"; fi
 nice -n 10 $slow ` + strings.Join(args, " ") + `
@@ -156,16 +179,21 @@ exit "$rc"
 `, nil
 }
 
-// countScript prints one line per Maildir folder under dir: the folder
-// ("." for the inbox), the number of messages and their bytes. A missing
-// dir gives "#missing".
-func countScript(dir string) string {
-	return `cd ` + remote.Quote(dir) + ` 2>/dev/null || { echo "#missing"; exit 0; }
-for d in . .[!.]* ..?*; do
+// countFolders prints one line per Maildir folder of the current
+// directory: the folder ("." for the inbox), the number of messages and
+// their bytes. The handover message is not counted: it exists only on the
+// mail server.
+const countFolders = `for d in . .[!.]* ..?*; do
   [ -d "$d/cur" ] || [ -d "$d/new" ] || continue
-  find "$d/cur" "$d/new" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk -v d="$d" '{n++; s+=$1} END {printf "%s\t%d\t%d\n", d, n, s}'
+  find "$d/cur" "$d/new" -maxdepth 1 -type f ! -name '*` + HandoverMarker + `-*' -printf '%s\n' 2>/dev/null | awk -v d="$d" '{n++; s+=$1} END {printf "%s\t%d\t%d\n", d, n, s}'
 done
 `
+
+// countScript counts the folders of the Maildir dir. A missing dir gives
+// "#missing".
+func countScript(dir string) string {
+	return `cd ` + remote.Quote(dir) + ` 2>/dev/null || { echo "#missing"; exit 0; }
+` + countFolders
 }
 
 // MailCountCommand counts the messages per folder of one mailbox on cPanel
@@ -179,11 +207,7 @@ func MailCountCommand(c MailCopy) (string, error) {
 		target = "sudo -n " + target
 	}
 	return c.source() + `echo "#source"
-cd "$src" && for d in . .[!.]* ..?*; do
-  [ -d "$d/cur" ] || [ -d "$d/new" ] || continue
-  find "$d/cur" "$d/new" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk -v d="$d" '{n++; s+=$1} END {printf "%s\t%d\t%d\n", d, n, s}'
-done
-echo "#target"
+` + countFolders + `echo "#target"
 ` + c.ssh() + ` ` + remote.Quote(c.Login+"@"+c.Host) + ` ` + remote.Quote(target) + `
 `, nil
 }
@@ -418,7 +442,7 @@ func MailCatchUpCommand(c MailCopy, since int64) (string, error) {
 	} else {
 		list = "sh -c " + remote.Quote(list)
 	}
-	rsync := []string{"rsync", "-a", "--files-from=\"$want\"", "--stats", "--chmod=D700,F600"}
+	rsync := append([]string{"rsync", "-a", "--files-from=\"$want\"", "--stats", "--chmod=D700,F600"}, rsyncSafe...)
 	if c.BWLimitKBps > 0 {
 		rsync = append(rsync, "--bwlimit="+strconv.Itoa(c.BWLimitKBps))
 	}
@@ -436,7 +460,6 @@ trap 'rm -rf "$tmp"' EXIT
 touch -d @` + strconv.FormatInt(since, 10) + ` "$tmp/since"
 have="$tmp/have"; new="$tmp/new"; want="$tmp/want"
 ` + c.ssh() + ` ` + remote.Quote(c.Login+"@"+c.Host) + ` ` + remote.Quote(list) + ` > "$have" || { echo "cannot list the mailbox on the mail server" >&2; exit 4; }
-cd "$src" || exit 3
 find . \( -path '*/cur/*' -o -path '*/new/*' \) -type f -newer "$tmp/since" -printf '%P\n' > "$new"
 awk 'NR==FNR { b=$0; sub(/:2,.*$/, "", b); have[b]=1; next }
      { n=split($0, p, "/"); b=p[n]; sub(/:2,.*$/, "", b); if (!(b in have)) print }' "$have" "$new" > "$want"
@@ -447,6 +470,104 @@ rc=$?
 if [ "$rc" -eq 24 ]; then rc=0; fi
 exit "$rc"
 `, nil
+}
+
+// copyBackIn runs as the account (runuser), in the staging folder: it
+// copies each fetched message ($want on stdin, paths relative to the
+// Maildir) into the Maildir $1, never over an existing file. As the
+// account, a symlink the customer put in their Maildir leads nowhere they
+// could not write themselves.
+const copyBackIn = `here=$1; n=0
+while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  d=${f%/*}
+  [ -d "$here/$d" ] || mkdir -p "$here/$d" || exit 6
+  [ -e "$here/$f" ] && continue
+  cp -p "$f" "$here/$f" || exit 6
+  n=$((n+1))
+done
+printf '#copied\t%s\n' "$n"
+`
+
+// copyBackPath is a Maildir message path as the copy back takes it: the
+// inbox's or a folder's cur/ or new/ ("cur/x", ".Sent/cur/x"), nothing
+// that could climb out of the Maildir.
+const copyBackPath = `^(\.[^.\/][^\/]*\/)?(cur|new)\/[^\/]+$`
+
+// MailCopyBackCommand copies back to cPanel the messages that arrived in a
+// mailbox on the mail server and are not on cPanel, after the account's
+// mail was reverted to cPanel. The mail server's copy stays as it is.
+//
+// It runs on the cPanel server as root, but root writes nothing in the
+// customer's folder: rsync fetches the messages into a private staging
+// folder, which is then given to the account, and the account copies them
+// into its own Maildir (copyBackIn).
+//
+// since (Unix time; 0 for all) limits the mail server's list to files
+// changed after it: the last mirror before the switch, when both sides
+// were the same. A message is the same on both sides when its Maildir file
+// name matches up to the flags (":2,…"), so one read or flagged on the mail
+// server is not copied back again. Only messages are taken (cur/ and new/
+// of the inbox and its folders), never Dovecot's own files or the handover
+// message, which belongs to the mail server.
+func MailCopyBackCommand(c MailCopy, since int64) (string, error) {
+	if err := c.Check(); err != nil {
+		return "", err
+	}
+	if since < 0 {
+		return "", fmt.Errorf("invalid time %d", since)
+	}
+	newer := ""
+	if since > 0 {
+		newer = " -newerct @" + strconv.FormatInt(since, 10)
+	}
+	list := "cd " + remote.Quote(c.Dest) + ` 2>/dev/null && find . \( -path '*/cur/*' -o -path '*/new/*' \) -type f` + newer + ` ! -name '*` + HandoverMarker + `-*' -printf '%P\n'`
+	if c.Sudo {
+		list = "sudo -n sh -c " + remote.Quote(list)
+	} else {
+		list = "sh -c " + remote.Quote(list)
+	}
+	rsync := append([]string{"rsync", "-a", "--files-from=\"$want\"", "--stats", "--chmod=D700,F600", "--no-owner", "--no-group"}, rsyncSafe...)
+	if c.BWLimitKBps > 0 {
+		rsync = append(rsync, "--bwlimit="+strconv.Itoa(c.BWLimitKBps))
+	}
+	if c.Sudo {
+		rsync = append(rsync, `--rsync-path='sudo -n rsync'`)
+	}
+	rsync = append(rsync, `-e "`+c.ssh()+`"`, remote.Quote(c.Login+"@"+c.Host+":"+strings.TrimSuffix(c.Dest, "/")+"/"), `"$in/"`)
+	return c.source() + `tmp=$(mktemp -d) || exit 4
+in=$(mktemp -d) || exit 4
+trap 'rm -rf "$tmp" "$in"' EXIT
+have="$tmp/have"; new="$tmp/new"; want="$tmp/want"
+` + c.ssh() + ` ` + remote.Quote(c.Login+"@"+c.Host) + ` ` + remote.Quote(list) + ` > "$new" || { echo "cannot list the mailbox on the mail server" >&2; exit 4; }
+find . \( -path '*/cur/*' -o -path '*/new/*' \) -type f -printf '%f\n' > "$have"
+awk 'NR==FNR { b=$0; sub(/:2,.*$/, "", b); have[b]=1; next }
+     !/` + copyBackPath + `/ { next }
+     { n=split($0, p, "/"); b=p[n]; sub(/:2,.*$/, "", b); if (!(b in have)) print }' "$have" "$new" > "$want"
+printf '#new\t%s\n' "$(wc -l < "$want" | tr -d ' ')"
+[ -s "$want" ] || exit 0
+nice -n 10 ` + strings.Join(rsync, " ") + `
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 24 ]; then exit "$rc"; fi
+chown -R "$u:" "$in" || exit 5
+cd "$in" || exit 5
+runuser -u "$u" -- sh -c ` + remote.Quote(copyBackIn) + ` sh "$here" < "$want"
+`, nil
+}
+
+// ParseCopyBack reads how many messages a copy back found on the mail
+// server that cPanel did not have, and how many it put on cPanel.
+func ParseCopyBack(out string) (found, copied int) {
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		if v, ok := strings.CutPrefix(l, "#new\t"); ok {
+			found, _ = strconv.Atoi(strings.TrimSpace(v))
+		}
+		if v, ok := strings.CutPrefix(l, "#copied\t"); ok {
+			copied, _ = strconv.Atoi(strings.TrimSpace(v))
+		}
+	}
+	return found, copied
 }
 
 // ParseCatchUp reads how many messages a catch-up copy found to copy.
@@ -483,14 +604,16 @@ func SetMailRoutingCommand(user, domain, routing string) (string, error) {
 	return "uapi --user=" + remote.Quote(user) + " --output=json Email set_always_accept domain=" + remote.Quote(domain) + " mxcheck=" + routing, nil
 }
 
-// ParseMailRouting reads the answer of MailRoutingCommand (the routing) or
-// of SetMailRoutingCommand ("" when it worked).
+// ParseMailRouting reads the answer of MailRoutingCommand or
+// SetMailRoutingCommand: the routing it reports, "" when it names none.
+// list_mxs answers with a list of domains, set_always_accept with one
+// object.
 func ParseMailRouting(out string) (string, error) {
 	var resp struct {
 		Result *struct {
-			Status any              `json:"status"`
-			Errors any              `json:"errors"`
-			Data   []map[string]any `json:"data"`
+			Status any             `json:"status"`
+			Errors any             `json:"errors"`
+			Data   json.RawMessage `json:"data"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &resp); err != nil || resp.Result == nil {
@@ -499,10 +622,86 @@ func ParseMailRouting(out string) (string, error) {
 	if !truthy(resp.Result.Status) {
 		return "", fmt.Errorf("cPanel refused: %v", resp.Result.Errors)
 	}
-	for _, d := range resp.Result.Data {
+	var data []map[string]any
+	if d := bytes.TrimSpace(resp.Result.Data); len(d) > 0 && d[0] == '{' {
+		var one map[string]any
+		if err := json.Unmarshal(d, &one); err != nil {
+			return "", fmt.Errorf("cPanel's answer is not readable")
+		}
+		data = append(data, one)
+	} else if len(d) > 0 && d[0] == '[' {
+		if err := json.Unmarshal(d, &data); err != nil {
+			return "", fmt.Errorf("cPanel's answer is not readable")
+		}
+	}
+	for _, d := range data {
 		if v, _ := d["mxcheck"].(string); mailRoutings[v] {
 			return v, nil
 		}
 	}
 	return "", nil
+}
+
+// HandoverMarker is in the file name of the handover message: one message
+// per mailbox, put in its INBOX on the mail server after the switch, with
+// the contacts, calendars and signatures it had on cPanel as attachments.
+const HandoverMarker = "cpmigrate-handover"
+
+var validHandoverID = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+
+// deliverScript runs on the mail server: it writes stdin as a new message
+// into the Maildir dest, through tmp/ as Maildir wants, unless a message
+// with the same id is already there (read or not). It prints "#delivered"
+// or "#already".
+func deliverScript(dest, id, owner string) string {
+	mark := remote.Quote("." + HandoverMarker + "-" + id + ".")
+	chown := ""
+	if owner != "" {
+		chown = `chown ` + remote.Quote(owner) + ` "tmp/$name" || { rm -f "tmp/$name"; exit 4; }
+`
+	}
+	return `cd ` + remote.Quote(dest) + ` 2>/dev/null || { echo "the mailbox ` + dest + ` is not on the mail server" >&2; exit 3; }
+for d in new cur tmp; do
+  if [ ! -d "$d" ] || [ -L "$d" ]; then echo "the mailbox ` + dest + ` has no $d folder" >&2; exit 3; fi
+done
+if ls -1 new cur 2>/dev/null | grep -q -F -- ` + mark + `; then cat >/dev/null; echo "#already"; exit 0; fi
+umask 077
+name="$(date +%s)` + "." + HandoverMarker + "-" + id + `.cpmigrate"
+cat > "tmp/$name" || { rm -f "tmp/$name"; exit 4; }
+if [ ! -s "tmp/$name" ]; then rm -f "tmp/$name"; echo "the message was empty" >&2; exit 4; fi
+` + chown + `mv "tmp/$name" "new/$name" || exit 4
+echo "#delivered"
+`
+}
+
+// MailDeliverCommand puts the message on its stdin into the INBOX of a
+// mailbox on its mail server, from the cPanel server, over the same login
+// as the copy. id names the message (HandoverMarker-id), so running it
+// again does not deliver it twice. It only adds a file: nothing in the
+// mailbox is changed.
+func MailDeliverCommand(c MailCopy, id string) (string, error) {
+	if err := c.Check(); err != nil {
+		return "", err
+	}
+	if !validHandoverID.MatchString(id) {
+		return "", fmt.Errorf("invalid message id %q", id)
+	}
+	target := "sh -c " + remote.Quote(deliverScript(strings.TrimSuffix(c.Dest, "/"), id, c.Owner))
+	if c.Sudo {
+		target = "sudo -n " + target
+	}
+	return sshSetup + c.ssh() + ` ` + remote.Quote(c.Login+"@"+c.Host) + ` ` + remote.Quote(target) + `
+`, nil
+}
+
+// ParseDeliver reads the output of MailDeliverCommand: whether the message
+// was put there now (false: it was there already).
+func ParseDeliver(out string) (delivered bool, err error) {
+	switch {
+	case strings.Contains(out, "#delivered"):
+		return true, nil
+	case strings.Contains(out, "#already"):
+		return false, nil
+	}
+	return false, fmt.Errorf("the mail server did not confirm the message")
 }

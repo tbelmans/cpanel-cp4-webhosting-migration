@@ -7,9 +7,14 @@ package worker
 // along to a server that has no mailboxes.
 
 import (
+	"context"
+	"fmt"
+	"net"
+	"slices"
 	"strings"
 
 	"github.com/xenius/cpanel-migration/internal/cp4"
+	"github.com/xenius/cpanel-migration/internal/store"
 )
 
 // mailHosts are names that serve mail (or mail clients) and must stay on
@@ -41,6 +46,78 @@ func fqdn(name, zone string, isTarget bool) string {
 		}
 	}
 	return n + "." + zone
+}
+
+// applyRecordChanges makes keepMail's changes in a zone.
+func (w *Worker) applyRecordChanges(ctx context.Context, zoneID int, changes []recordChange, lg mailLog) error {
+	for _, c := range changes {
+		var err error
+		switch {
+		case c.Old != nil && c.New != nil:
+			err = w.cp4.UpdateRecord(ctx, zoneID, *c.New)
+		case c.Old != nil:
+			err = w.cp4.DeleteRecord(ctx, zoneID, c.Old.ID)
+		default:
+			err = w.cp4.CreateRecord(ctx, zoneID, *c.New)
+		}
+		if err != nil {
+			return fmt.Errorf("keep mail on the cPanel server (%s): %w", c.Why, err)
+		}
+		lg.Info("mail: %s", c.Why)
+	}
+	return nil
+}
+
+// mailSwitched reports whether the account's mail of domain moved to CP4.
+func (w *Worker) mailSwitched(jobID int, domain string) bool {
+	sws, err := w.st.MailSwitches(jobID)
+	if err != nil {
+		return false
+	}
+	for _, s := range sws {
+		if strings.EqualFold(s.Domain, domain) && s.SwitchedAt != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// keepMailAfterUndo runs keepMail on a domain whose mail switch was undone
+// when its website already moved to CP4: the records put back may send
+// mail through the domain itself ("MX example.be."), which now leads to
+// the CP4 web server.
+func (w *Worker) keepMailAfterUndo(ctx context.Context, job *store.Job, cpanelAddrs []string, domain string, lg mailLog) error {
+	zone, sub, err := w.findZone(ctx, domain)
+	if err != nil || sub != "" {
+		return err
+	}
+	records, err := w.cp4.Records(ctx, zone.ID)
+	if err != nil {
+		return err
+	}
+	full := strings.ToLower(zone.Fullname)
+	moved := false
+	for _, r := range records {
+		if r.Type == "A" && (r.Name == "" || r.Name == "@") && !slices.Contains(cpanelAddrs, r.Content) {
+			moved = true
+		}
+	}
+	if !moved {
+		return nil
+	}
+	oldIP := job.Target.SourceIP
+	for _, a := range cpanelAddrs {
+		if oldIP != "" {
+			break
+		}
+		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
+			oldIP = a
+		}
+	}
+	if oldIP == "" {
+		return fmt.Errorf("the website of %s is on CP4 and the cPanel server's address is not known: point its MX and mail.%s at the cPanel server by hand", full, full)
+	}
+	return w.applyRecordChanges(ctx, zone.ID, keepMail(records, full, "", oldIP, []string{full, "www." + full}, w.cfg.Migration.DNSTTL), lg)
 }
 
 // keepMail returns the changes that keep mail on the old server (oldIP)

@@ -20,7 +20,8 @@ const (
 	MoveWaitingDNS = "WAITING_DNS" // the customer changes the records; the MX watch looks
 	MoveCatchingUp = "CATCHING_UP" // switched; catch-up copies run
 	MoveMoved      = "MOVED"       // done
-	MoveRolledBack = "ROLLED_BACK" // the switch was undone
+	MoveRolledBack = "ROLLED_BACK" // reverted to cPanel: the switched domains' mail is copied back (MailSwitch.Back…)
+	MoveStopped    = "STOPPED"     // an operator stopped it before any domain switched; it can be planned again
 )
 
 const mailSwitchSchema = `CREATE TABLE IF NOT EXISTS migration_mail_switch (
@@ -37,6 +38,19 @@ const mailSwitchSchema = `CREATE TABLE IF NOT EXISTS migration_mail_switch (
 	catchups_done    INT          NOT NULL DEFAULT 0,
 	copied_before    DATETIME     NULL,
 	note             TEXT         NULL,
+	routed_at        DATETIME     NULL,
+	stopped_at       DATETIME     NULL,
+	moved_mail_at    DATETIME     NULL,
+	mx_state         VARCHAR(16)  NOT NULL DEFAULT '',
+	mx_checked_at    DATETIME     NULL,
+	ns_checked_at    DATETIME     NULL,
+	spf_mail_at      DATETIME     NULL,
+	proxy_at         DATETIME     NULL,
+	proxy_note       VARCHAR(500) NOT NULL DEFAULT '',
+	back_copies      INT          NOT NULL DEFAULT 0,
+	back_copy_at     DATETIME     NULL,
+	back_note        VARCHAR(500) NOT NULL DEFAULT '',
+	mx_back_at       DATETIME     NULL,
 	PRIMARY KEY (job_id, domain)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
 
@@ -56,6 +70,12 @@ type MailMove struct {
 	MovedMailAt  *time.Time `json:"movedMailAt"`
 	TicketID     int        `json:"ticketId"`
 	TicketNumber string     `json:"ticketNumber"`
+	// Reminders counts the reminders of the records sent (by the schedule
+	// or an operator); ReminderAt is the last one.
+	Reminders int `json:"reminders"`
+	// Alert is what an operator should look at now (one line per cause),
+	// worked out again on every round of the schedule; "" when all is well.
+	Alert string `json:"alert"`
 }
 
 // MailSwitch is the switch of one mail domain.
@@ -81,6 +101,35 @@ type MailSwitch struct {
 	// the catch-ups take what arrived on cPanel after it.
 	CopiedBefore *time.Time `json:"copiedBefore"`
 	Note         string     `json:"note"`
+	// RoutedAt is when cPanel was set to deliver the domain's mail to its
+	// MX; nil while that has to be tried again.
+	RoutedAt *time.Time `json:"routedAt"`
+	// StoppedAt is when an operator stopped waiting for the customer to
+	// change the domain's records: its mail stays on cPanel.
+	StoppedAt *time.Time `json:"stoppedAt"`
+	// MovedMailAt is when the customer got the new settings for this domain.
+	MovedMailAt *time.Time `json:"movedMailAt"`
+	// MXState is what the last look at the domain's MX found (worker
+	// mxState), at MXCheckedAt.
+	MXState     string     `json:"mxState"`
+	MXCheckedAt *time.Time `json:"mxCheckedAt"`
+	// NSCheckedAt is the last look at a waiting domain's nameservers.
+	NSCheckedAt *time.Time `json:"nsCheckedAt"`
+	// SPFMailAt is when the customer was asked again for the SPF record.
+	SPFMailAt *time.Time `json:"spfMailAt"`
+	// ProxyAt is when mail.<domain> was put on the mail proxy (nil while
+	// that is still to be done), ProxyNote what the last try found.
+	ProxyAt   *time.Time `json:"proxyAt"`
+	ProxyNote string     `json:"proxyNote"`
+	// After a revert to cPanel (UndoneAt, no SwitchedAt), the mail that
+	// arrived on the mail server since the switch is copied back to cPanel:
+	// every hour until MXBackAt (the MX points at cPanel again; at once for
+	// a domain on Xenius DNS), then BackCopies counts the copies on the
+	// catch-up schedule. BackCopyAt is the last one, BackNote its result.
+	BackCopies int        `json:"backCopies"`
+	BackCopyAt *time.Time `json:"backCopyAt"`
+	BackNote   string     `json:"backNote"`
+	MXBackAt   *time.Time `json:"mxBackAt"`
 }
 
 func nullTime(t *time.Time) any {
@@ -102,40 +151,102 @@ func timePtr(n sql.NullTime) *time.Time {
 func (s *Store) GetMailMove(jobID int) (MailMove, error) {
 	var m MailMove
 	var planned, announced, lastCopy, switched, action, reminder, moved sql.NullTime
-	var note, catchNote sql.NullString
+	var note, catchNote, alert sql.NullString
 	err := s.db.QueryRow(`SELECT planned_at, phase, phase_note, announced_at, announce_to, last_copy_at, switched_at, catchups_done, catchup_note,
-			action_mail_at, reminder_at, moved_mail_at, ticket_id, ticket_number
+			action_mail_at, reminder_at, moved_mail_at, ticket_id, ticket_number, reminders, alert
 		FROM migration_mail_jobs WHERE job_id = ?`, jobID).Scan(&planned, &m.Phase, &note, &announced, &m.AnnounceTo, &lastCopy, &switched,
-		&m.CatchUpsDone, &catchNote, &action, &reminder, &moved, &m.TicketID, &m.TicketNumber)
+		&m.CatchUpsDone, &catchNote, &action, &reminder, &moved, &m.TicketID, &m.TicketNumber, &m.Reminders, &alert)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, nil
 	}
 	if err != nil {
 		return m, err
 	}
-	m.PhaseNote, m.CatchUpNote = note.String, catchNote.String
+	m.PhaseNote, m.CatchUpNote, m.Alert = note.String, catchNote.String, alert.String
 	m.PlannedAt, m.AnnouncedAt, m.LastCopyAt, m.SwitchedAt = timePtr(planned), timePtr(announced), timePtr(lastCopy), timePtr(switched)
 	m.ActionMailAt, m.ReminderAt, m.MovedMailAt = timePtr(action), timePtr(reminder), timePtr(moved)
 	return m, nil
 }
 
 // PlanMailMove sets an account's move date. An account that is switched
-// or moved already is left alone; ok reports whether it was planned.
+// or moved already is left alone, unless an operator stopped waiting for
+// some of its domains: those are planned again. ok reports whether it was
+// planned.
 func (s *Store) PlanMailMove(jobID int, at time.Time) (ok bool, err error) {
-	res, err := s.db.Exec(`INSERT INTO migration_mail_jobs (job_id, planned_at, phase) VALUES (?, ?, 'PLANNED')
-		ON DUPLICATE KEY UPDATE
-			planned_at = IF(phase IN ('', 'PLANNED', 'WAITING', 'ROLLED_BACK'), VALUES(planned_at), planned_at),
-			phase_note = IF(phase IN ('', 'PLANNED', 'WAITING', 'ROLLED_BACK'), NULL, phase_note),
-			phase = IF(phase IN ('', 'PLANNED', 'WAITING', 'ROLLED_BACK'), 'PLANNED', phase)`, jobID, at.UTC())
+	m, err := s.GetMailMove(jobID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	var stopped int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM migration_mail_switch WHERE job_id = ? AND stopped_at IS NOT NULL AND switched_at IS NULL`, jobID).Scan(&stopped); err != nil {
+		return false, err
+	}
+	switch {
+	case m.Phase == "", m.Phase == MovePlanned, m.Phase == MoveWaiting, m.Phase == MoveRolledBack, m.Phase == MoveStopped:
+	case stopped > 0 && (m.Phase == MoveMoved || m.Phase == MoveCatchingUp):
+	default:
 		return false, nil
 	}
-	m, err := s.GetMailMove(jobID)
-	return err == nil && m.Phase == MovePlanned, err
+	again := m.Phase == MoveStopped || m.Phase == MoveRolledBack || stopped > 0
+	if _, err := s.db.Exec(`INSERT INTO migration_mail_jobs (job_id, planned_at, phase) VALUES (?, ?, 'PLANNED')
+		ON DUPLICATE KEY UPDATE planned_at = VALUES(planned_at), phase_note = NULL, phase = 'PLANNED', alert = NULL`, jobID, at.UTC()); err != nil {
+		return false, err
+	}
+	if again {
+		// The domains waited for before get the records (and reminders)
+		// again from the new date.
+		if _, err := s.db.Exec(`UPDATE migration_mail_jobs SET action_mail_at = NULL, reminder_at = NULL, reminders = 0 WHERE job_id = ?`, jobID); err != nil {
+			return false, err
+		}
+		if _, err := s.db.Exec(`UPDATE migration_mail_switch SET stopped_at = NULL, mx_state = '', spf_mail_at = NULL,
+			undone_at = NULL, back_copies = 0, back_copy_at = NULL, back_note = '', mx_back_at = NULL WHERE job_id = ? AND switched_at IS NULL`, jobID); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// StopWaiting stops a move for the domains not switched yet: an operator's
+// decision when a customer does not change their records (or the move
+// should not happen). Their mail stays on cPanel. With no domain switched
+// the move is STOPPED; otherwise the switched ones go on. It returns the
+// domains stopped.
+func (s *Store) StopWaiting(jobID int, at time.Time) ([]string, error) {
+	sws, err := s.MailSwitches(jobID)
+	if err != nil {
+		return nil, err
+	}
+	var stopped []string
+	switched := 0
+	for _, sw := range sws {
+		switch {
+		case sw.SwitchedAt != nil:
+			switched++
+		case sw.StoppedAt == nil:
+			stopped = append(stopped, sw.Domain)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE migration_mail_switch SET stopped_at = ? WHERE job_id = ? AND switched_at IS NULL AND stopped_at IS NULL`, at.UTC(), jobID); err != nil {
+		return nil, err
+	}
+	if switched == 0 {
+		if _, err := s.db.Exec(`UPDATE migration_mail_jobs SET phase = 'STOPPED', phase_note = NULL, alert = NULL WHERE job_id = ?`, jobID); err != nil {
+			return nil, err
+		}
+	}
+	return stopped, nil
+}
+
+// CountReminder records one more reminder of the records, sent at at.
+func (s *Store) CountReminder(jobID int, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE migration_mail_jobs SET reminders = reminders + 1, reminder_at = ? WHERE job_id = ?`, at.UTC(), jobID)
+	return err
+}
+
+// SetMailAlert stores what an operator should look at ("" for nothing).
+func (s *Store) SetMailAlert(jobID int, alert string) error {
+	_, err := s.db.Exec(`UPDATE migration_mail_jobs SET alert = ? WHERE job_id = ?`, nullStr(clip(alert, 2000)), jobID)
+	return err
 }
 
 // SetMailPhase changes an account's phase, with why (or "").
@@ -201,18 +312,20 @@ func (s *Store) SetMailTicket(jobID, id int, number string) error {
 	return err
 }
 
-// ResetMailMove clears the switch after an undo: the account can be
-// planned again.
+// ResetMailMove puts an account's move in ROLLED_BACK after a revert to
+// cPanel: it can be planned again once its mail is copied back.
 func (s *Store) ResetMailMove(jobID int) error {
 	_, err := s.db.Exec(`UPDATE migration_mail_jobs SET phase = 'ROLLED_BACK', switched_at = NULL, catchups_done = 0, catchup_note = NULL,
-		action_mail_at = NULL, reminder_at = NULL, moved_mail_at = NULL WHERE job_id = ?`, jobID)
+		action_mail_at = NULL, reminder_at = NULL, reminders = 0, moved_mail_at = NULL, alert = NULL WHERE job_id = ?`, jobID)
 	return err
 }
 
 // MailSwitches lists an account's mail domains with their switch.
 func (s *Store) MailSwitches(jobID int) ([]MailSwitch, error) {
 	rows, err := s.db.Query(`SELECT job_id, domain, xenius_dns, nameservers, COALESCE(cp4_records_json, ''), COALESCE(snapshot_json, ''),
-			routing_before, switched_at, mx_seen_at, undone_at, catchups_done, copied_before, COALESCE(note, '')
+			routing_before, switched_at, mx_seen_at, undone_at, catchups_done, copied_before, COALESCE(note, ''),
+			routed_at, stopped_at, moved_mail_at, mx_state, mx_checked_at, ns_checked_at, spf_mail_at, proxy_at, proxy_note,
+			back_copies, back_copy_at, back_note, mx_back_at
 		FROM migration_mail_switch WHERE job_id = ? ORDER BY domain`, jobID)
 	if err != nil {
 		return nil, err
@@ -222,10 +335,15 @@ func (s *Store) MailSwitches(jobID int) ([]MailSwitch, error) {
 	for rows.Next() {
 		var m MailSwitch
 		var ns, rec, snap string
-		var sw, seen, undone, before sql.NullTime
-		if err := rows.Scan(&m.JobID, &m.Domain, &m.XeniusDNS, &ns, &rec, &snap, &m.RoutingBefore, &sw, &seen, &undone, &m.CatchUps, &before, &m.Note); err != nil {
+		var sw, seen, undone, before, routed, stopped, moved, mxAt, nsAt, spfAt, proxyAt, backAt, mxBack sql.NullTime
+		if err := rows.Scan(&m.JobID, &m.Domain, &m.XeniusDNS, &ns, &rec, &snap, &m.RoutingBefore, &sw, &seen, &undone, &m.CatchUps, &before, &m.Note,
+			&routed, &stopped, &moved, &m.MXState, &mxAt, &nsAt, &spfAt, &proxyAt, &m.ProxyNote,
+			&m.BackCopies, &backAt, &m.BackNote, &mxBack); err != nil {
 			return nil, err
 		}
+		m.ProxyAt, m.BackCopyAt, m.MXBackAt = timePtr(proxyAt), timePtr(backAt), timePtr(mxBack)
+		m.RoutedAt, m.StoppedAt, m.MovedMailAt = timePtr(routed), timePtr(stopped), timePtr(moved)
+		m.MXCheckedAt, m.NSCheckedAt, m.SPFMailAt = timePtr(mxAt), timePtr(nsAt), timePtr(spfAt)
 		m.Nameservers = splitList(ns)
 		if rec != "" {
 			m.CP4Records = json.RawMessage(rec)
@@ -259,14 +377,23 @@ func (s *Store) SaveMailSwitch(m MailSwitch) error {
 		snap = string(m.Snapshot)
 	}
 	_, err := s.db.Exec(`INSERT INTO migration_mail_switch (job_id, domain, xenius_dns, nameservers, cp4_records_json, snapshot_json, routing_before,
-			switched_at, mx_seen_at, undone_at, catchups_done, copied_before, note)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			switched_at, mx_seen_at, undone_at, catchups_done, copied_before, note,
+			routed_at, stopped_at, moved_mail_at, mx_state, mx_checked_at, ns_checked_at, spf_mail_at, proxy_at, proxy_note,
+			back_copies, back_copy_at, back_note, mx_back_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE xenius_dns = VALUES(xenius_dns), nameservers = VALUES(nameservers),
 			cp4_records_json = COALESCE(VALUES(cp4_records_json), cp4_records_json), snapshot_json = VALUES(snapshot_json),
 			routing_before = VALUES(routing_before), switched_at = VALUES(switched_at), mx_seen_at = VALUES(mx_seen_at),
-			undone_at = VALUES(undone_at), catchups_done = VALUES(catchups_done), copied_before = VALUES(copied_before), note = VALUES(note)`,
+			undone_at = VALUES(undone_at), catchups_done = VALUES(catchups_done), copied_before = VALUES(copied_before), note = VALUES(note),
+			routed_at = VALUES(routed_at), stopped_at = VALUES(stopped_at), moved_mail_at = VALUES(moved_mail_at), mx_state = VALUES(mx_state),
+			mx_checked_at = VALUES(mx_checked_at), ns_checked_at = VALUES(ns_checked_at), spf_mail_at = VALUES(spf_mail_at),
+			proxy_at = VALUES(proxy_at), proxy_note = VALUES(proxy_note),
+			back_copies = VALUES(back_copies), back_copy_at = VALUES(back_copy_at), back_note = VALUES(back_note), mx_back_at = VALUES(mx_back_at)`,
 		m.JobID, clip(m.Domain, 255), m.XeniusDNS, clip(strings.Join(m.Nameservers, ","), 255), rec, snap, m.RoutingBefore,
-		nullTime(m.SwitchedAt), nullTime(m.MXSeenAt), nullTime(m.UndoneAt), m.CatchUps, nullTime(m.CopiedBefore), nullStr(m.Note))
+		nullTime(m.SwitchedAt), nullTime(m.MXSeenAt), nullTime(m.UndoneAt), m.CatchUps, nullTime(m.CopiedBefore), nullStr(m.Note),
+		nullTime(m.RoutedAt), nullTime(m.StoppedAt), nullTime(m.MovedMailAt), clip(m.MXState, 16), nullTime(m.MXCheckedAt), nullTime(m.NSCheckedAt), nullTime(m.SPFMailAt),
+		nullTime(m.ProxyAt), clip(m.ProxyNote, 500),
+		m.BackCopies, nullTime(m.BackCopyAt), clip(m.BackNote, 500), nullTime(m.MXBackAt))
 	return err
 }
 

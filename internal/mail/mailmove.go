@@ -20,11 +20,31 @@ type MailDomainRecords struct {
 	Records     []MailRecord
 }
 
+// MailMoveState is where a domain's mail move is, for the website mails
+// (which must not contradict it).
+type MailMoveState struct {
+	Moved   bool      // the domain's mail is on the new platform
+	Waiting bool      // the customer got the records to set for it, on SentOn
+	SentOn  time.Time //
+	Planned time.Time // the move's date, when it is planned and not started
+}
+
+// mailMoveLine says where the mail move is, in lang ("" when there is none).
+func mailMoveLine(lang string, s MailMoveState, moved, waiting, planned string) string {
+	c := mailMoveCopyFor(lang)
+	switch {
+	case s.Moved:
+		return moved
+	case s.Waiting:
+		return fmt.Sprintf(waiting, c.longDate(s.SentOn))
+	case !s.Planned.IsZero():
+		return fmt.Sprintf(planned, c.longDate(s.Planned))
+	}
+	return ""
+}
+
 // MailRecord is one record to set.
 type MailRecord struct{ Type, Name, Value string }
-
-// MailboxLogin is a mailbox and its login on the new platform.
-type MailboxLogin struct{ Address, Login string }
 
 // MailAnnounce tells the customer when their mail moves.
 type MailAnnounce struct {
@@ -34,6 +54,9 @@ type MailAnnounce struct {
 	// OwnDNS are the domains whose DNS the customer manages: they will
 	// change records on the day.
 	OwnDNS []string
+	// ClientHost is the server mail apps use (default mail.xenius.be),
+	// WebmailURL the webmail: the announcement gives the settings.
+	ClientHost, WebmailURL string
 }
 
 // MailDNSAction gives the records to set, for the domains whose DNS the
@@ -43,14 +66,21 @@ type MailDNSAction struct {
 	To, ClientName, Language string
 	Domains                  []MailDomainRecords
 	Reminder                 bool
+	// SentOn is when the records were first sent (a reminder names it).
+	SentOn time.Time
+	// SPFOnly: the MX already points at the new servers, only the SPF
+	// record is still missing (Domains then carry just that record).
+	SPFOnly bool
 }
 
 // MailMoved tells the customer their mail has moved, with the settings.
 type MailMoved struct {
 	To, ClientName, Language string
 	Domains                  []string
-	Mailboxes                []MailboxLogin
-	ClientHost, WebmailURL   string
+	// Mailboxes are the addresses that moved; each logs in with its own
+	// address as the user name.
+	Mailboxes              []string
+	ClientHost, WebmailURL string
 }
 
 type mailMoveCopy struct {
@@ -60,12 +90,14 @@ type mailMoveCopy struct {
 	Weekdays               [7]string // Sunday first
 	// Announcement
 	AnnSubject, AnnHeading, AnnIntro, AnnKeep, AnnChange, AnnOwnDNS, AnnNoAction string
+	AnnWebmail, ActNoteMailHost                                                  string
 	// Action needed / reminder
 	ActSubject, ActRemSubject, ActHeading, ActIntro, ActRemIntro, ActDomain string
+	ActRemSent, ActSPFSubject, ActSPFHeading, ActSPFIntro, ActSPFAfter      string
 	ColType, ColName, ColValue, ActNoteMX, ActNoteSPF, ActAfter             string
 	// Moved
 	MovSubject, MovHeading, MovDone, MovSettings, MovIncoming, MovOutgoing, MovPassword   string
-	MovIncomingValue, MovOutgoingValue, MovPasswordValue, MovLogins, ColAddress, ColLogin string
+	MovIncomingValue, MovOutgoingValue, MovPasswordValue, MovUser, MovUserValue, MovBoxes string
 	MovAuto, MovWebmail, MovWebmailButton, MovNotMoved                                    string
 }
 
@@ -76,11 +108,14 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		Months:   [12]string{"januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"},
 		Weekdays: [7]string{"zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag"},
 
-		AnnSubject:  "Je e-mail verhuist op %s naar ons nieuwe platform",
-		AnnHeading:  "Je e-mail verhuist op %s",
-		AnnIntro:    "Op %s verhuizen we de mailboxen van %s naar het nieuwe mailplatform van Xenius.",
-		AnnKeep:     "Je e-mailadressen, je wachtwoorden en al je mails en mappen gaan mee. Tijdens de verhuis blijft je mail gewoon binnenkomen: er gaat niets verloren.",
-		AnnChange:   "Na de verhuis heeft je mailprogramma (Outlook, Apple Mail, je smartphone) nieuwe instellingen nodig. Die sturen we je op de dag zelf, met de gegevens per mailbox.",
+		AnnSubject:      "Je e-mail verhuist op %s naar ons nieuwe platform",
+		AnnHeading:      "Je e-mail verhuist op %s",
+		AnnIntro:        "Op %s verhuizen we de mailboxen van %s naar het nieuwe mailplatform van Xenius.",
+		AnnKeep:         "Je e-mailadressen, je wachtwoorden en al je mails en mappen gaan mee. Tijdens de verhuis blijft je mail gewoon binnenkomen: er gaat niets verloren.",
+		AnnChange:       "Je mailprogramma (Outlook, Apple Mail, je smartphone) blijft in de meeste gevallen gewoon werken: je wachtwoord verhuist mee. Stel je een mailprogramma opnieuw in of wil je je instellingen nakijken, gebruik dan deze gegevens:",
+		AnnWebmail:      "Je mail lezen in je browser kan na de verhuis via %s.",
+		ActNoteMailHost: "Bestaat %s al als A- of AAAA-record, verwijder dat record dan: het CNAME-record hierboven komt in de plaats.",
+
 		AnnOwnDNS:   "Je domeinnaam %s gebruikt nameservers die Xenius niet beheert. Op %s pas je daarom zelf enkele DNS-records aan bij de partij die je DNS beheert. De exacte records sturen we je die ochtend.",
 		AnnNoAction: "Je hoeft nu niets te doen.",
 
@@ -91,26 +126,32 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		ActRemIntro:   "We zien nog geen wijziging aan je e-mailrecords. Tot ze aangepast zijn, komt je mail nog op de oude server binnen. Wil je deze records aanpassen bij de partij die je DNS beheert?",
 		ActDomain:     "%s (nameservers: %s)",
 		ColType:       "Type", ColName: "Naam", ColValue: "Waarde",
-		ActNoteMX:  "Verwijder de andere MX-records.",
-		ActNoteSPF: "Er mag maar één SPF-record zijn (een TXT-record dat begint met v=spf1): vervang het bestaande door deze waarde.",
-		ActAfter:   "Zodra de records aangepast zijn, komt nieuwe mail op het nieuwe platform binnen. Mail die door caching nog even bij de oude server aankomt, zetten wij er de dagen erna vanzelf bij. Je hoeft ons niets te laten weten: zodra we de wijziging zien, krijg je de nieuwe instellingen voor je mailprogramma.",
+		ActRemSent:    "Op %s stuurden we je de e-mailrecords hieronder.",
+		ActSPFSubject: "Nog één record voor de e-mail van %s",
+		ActSPFHeading: "Nog één e-mailrecord aan te passen",
+		ActSPFIntro:   "Je e-mail komt nu binnen op het nieuwe mailplatform: bedankt om de records aan te passen. Eén record staat nog niet goed: het SPF-record. Zonder dat record kunnen andere mailservers de mails die je verstuurt weigeren of als spam zien. Wil je het aanpassen bij de partij die je DNS beheert?",
+		ActSPFAfter:   "Je hoeft ons niets te laten weten: we kijken zelf of het record goed staat.",
+		ActNoteMX:     "Verwijder de andere MX-records.",
+		ActNoteSPF:    "Er mag maar één SPF-record zijn (een TXT-record dat begint met v=spf1): vervang het bestaande door deze waarde.",
+		ActAfter:      "Zodra de records aangepast zijn, komt nieuwe mail op het nieuwe platform binnen. Mail die door caching nog even bij de oude server aankomt, zetten wij er de dagen erna vanzelf bij. Je hoeft ons niets te laten weten: zodra we de wijziging zien, krijg je een bevestiging.",
 
-		MovSubject:       "Je e-mail is verhuisd: de nieuwe instellingen voor je mailprogramma",
+		MovSubject:       "Je e-mail is verhuisd naar het nieuwe mailplatform",
 		MovHeading:       "Je e-mail is verhuisd",
 		MovDone:          "De mailboxen van %s staan nu op het nieuwe mailplatform van Xenius. Je e-mailadressen en wachtwoorden zijn dezelfde gebleven en al je mails en mappen zijn meeverhuisd.",
-		MovSettings:      "Stel je mailprogramma in met deze gegevens:",
+		MovSettings:      "Je mailprogramma werkt in de meeste gevallen gewoon verder. Stel je het opnieuw in of wil je het nakijken, gebruik dan deze gegevens:",
 		MovIncoming:      "Inkomende server (IMAP)",
 		MovOutgoing:      "Uitgaande server (SMTP)",
 		MovPassword:      "Wachtwoord",
 		MovIncomingValue: "%s, poort 993, SSL/TLS",
 		MovOutgoingValue: "%s, poort 465 (SSL/TLS) of 587 (STARTTLS)",
 		MovPasswordValue: "ongewijzigd",
-		MovLogins:        "Je gebruikersnaam per mailbox:",
-		ColAddress:       "E-mailadres", ColLogin: "Gebruikersnaam",
-		MovAuto:          "Outlook en de meeste smartphones vinden de nieuwe instellingen vaak zelf: geef dan je e-mailadres en wachtwoord op.",
+		MovUser:          "Gebruikersnaam",
+		MovUserValue:     "je volledige e-mailadres",
+		MovBoxes:         "Deze mailboxen zijn verhuisd:",
+		MovAuto:          "Stel je een nieuw toestel in? Outlook en de meeste smartphones vinden de instellingen vaak zelf: geef dan je e-mailadres en wachtwoord op.",
 		MovWebmail:       "Je mail lezen kan ook in je browser.",
 		MovWebmailButton: "Naar webmail",
-		MovNotMoved:      "Contactpersonen en handtekeningen die je in de oude webmail bewaarde, zijn niet meeverhuisd.",
+		MovNotMoved:      "Had je in een mailbox contactpersonen, agenda's of handtekeningen? Dan staat daar een apart bericht met die bestanden als bijlage en de uitleg om ze te importeren.",
 	},
 	"fr": {
 		Greeting: "Bonjour %s,", GreetingNone: "Bonjour,",
@@ -118,11 +159,14 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		Months:   [12]string{"janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"},
 		Weekdays: [7]string{"dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"},
 
-		AnnSubject:  "Votre messagerie déménage le %s vers notre nouvelle plateforme",
-		AnnHeading:  "Votre messagerie déménage le %s",
-		AnnIntro:    "Le %s, nous déménageons les boîtes mail de %s vers la nouvelle plateforme de messagerie de Xenius.",
-		AnnKeep:     "Vos adresses e-mail, vos mots de passe et tous vos messages et dossiers suivent. Pendant le déménagement, vos e-mails continuent d'arriver : rien ne se perd.",
-		AnnChange:   "Après le déménagement, votre logiciel de messagerie (Outlook, Apple Mail, votre smartphone) aura besoin de nouveaux réglages. Nous vous les envoyons le jour même, avec les données de chaque boîte.",
+		AnnSubject:      "Votre messagerie déménage le %s vers notre nouvelle plateforme",
+		AnnHeading:      "Votre messagerie déménage le %s",
+		AnnIntro:        "Le %s, nous déménageons les boîtes mail de %s vers la nouvelle plateforme de messagerie de Xenius.",
+		AnnKeep:         "Vos adresses e-mail, vos mots de passe et tous vos messages et dossiers suivent. Pendant le déménagement, vos e-mails continuent d'arriver : rien ne se perd.",
+		AnnChange:       "Votre logiciel de messagerie (Outlook, Apple Mail, votre smartphone) continue de fonctionner dans la plupart des cas : votre mot de passe suit. Si vous configurez un logiciel à nouveau ou voulez vérifier vos réglages, utilisez ces données :",
+		AnnWebmail:      "Après le déménagement, vous pouvez lire vos e-mails dans votre navigateur via %s.",
+		ActNoteMailHost: "Si %s existe déjà comme enregistrement A ou AAAA, supprimez cet enregistrement : l'enregistrement CNAME ci-dessus le remplace.",
+
 		AnnOwnDNS:   "Votre nom de domaine %s utilise des serveurs de noms que Xenius ne gère pas. Le %s, vous modifierez donc vous-même quelques enregistrements DNS chez votre gestionnaire DNS. Nous vous enverrons les enregistrements exacts ce matin-là.",
 		AnnNoAction: "Vous n'avez rien à faire pour l'instant.",
 
@@ -133,26 +177,32 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		ActRemIntro:   "Nous ne voyons pas encore de changement dans vos enregistrements e-mail. Tant qu'ils ne sont pas modifiés, vos e-mails arrivent encore sur l'ancien serveur. Pouvez-vous modifier ces enregistrements chez votre gestionnaire DNS ?",
 		ActDomain:     "%s (serveurs de noms : %s)",
 		ColType:       "Type", ColName: "Nom", ColValue: "Valeur",
-		ActNoteMX:  "Supprimez les autres enregistrements MX.",
-		ActNoteSPF: "Il ne peut y avoir qu'un seul enregistrement SPF (un enregistrement TXT qui commence par v=spf1) : remplacez l'existant par cette valeur.",
-		ActAfter:   "Dès que les enregistrements sont modifiés, les nouveaux e-mails arrivent sur la nouvelle plateforme. Ceux qui arrivent encore sur l'ancien serveur à cause du cache, nous les y ajoutons automatiquement les jours suivants. Inutile de nous prévenir : dès que nous voyons le changement, vous recevez les nouveaux réglages pour votre logiciel de messagerie.",
+		ActRemSent:    "Le %s, nous vous avons envoyé les enregistrements e-mail ci-dessous.",
+		ActSPFSubject: "Encore un enregistrement pour la messagerie de %s",
+		ActSPFHeading: "Encore un enregistrement e-mail à modifier",
+		ActSPFIntro:   "Vos e-mails arrivent maintenant sur la nouvelle plateforme de messagerie : merci d'avoir modifié les enregistrements. Un enregistrement n'est pas encore correct : l'enregistrement SPF. Sans lui, d'autres serveurs de messagerie peuvent refuser les e-mails que vous envoyez ou les classer comme spam. Pouvez-vous le modifier chez votre gestionnaire DNS ?",
+		ActSPFAfter:   "Inutile de nous prévenir : nous vérifions nous-mêmes que l'enregistrement est correct.",
+		ActNoteMX:     "Supprimez les autres enregistrements MX.",
+		ActNoteSPF:    "Il ne peut y avoir qu'un seul enregistrement SPF (un enregistrement TXT qui commence par v=spf1) : remplacez l'existant par cette valeur.",
+		ActAfter:      "Dès que les enregistrements sont modifiés, les nouveaux e-mails arrivent sur la nouvelle plateforme. Ceux qui arrivent encore sur l'ancien serveur à cause du cache, nous les y ajoutons automatiquement les jours suivants. Inutile de nous prévenir : dès que nous voyons le changement, vous recevez une confirmation.",
 
-		MovSubject:       "Votre messagerie a déménagé : les nouveaux réglages pour votre logiciel",
+		MovSubject:       "Votre messagerie a déménagé vers la nouvelle plateforme",
 		MovHeading:       "Votre messagerie a déménagé",
 		MovDone:          "Les boîtes mail de %s sont maintenant sur la nouvelle plateforme de messagerie de Xenius. Vos adresses e-mail et vos mots de passe n'ont pas changé, et tous vos messages et dossiers ont suivi.",
-		MovSettings:      "Configurez votre logiciel de messagerie avec ces données :",
+		MovSettings:      "Votre logiciel de messagerie continue de fonctionner dans la plupart des cas. Si vous le configurez à nouveau ou voulez le vérifier, utilisez ces données :",
 		MovIncoming:      "Serveur entrant (IMAP)",
 		MovOutgoing:      "Serveur sortant (SMTP)",
 		MovPassword:      "Mot de passe",
 		MovIncomingValue: "%s, port 993, SSL/TLS",
 		MovOutgoingValue: "%s, port 465 (SSL/TLS) ou 587 (STARTTLS)",
 		MovPasswordValue: "inchangé",
-		MovLogins:        "Votre nom d'utilisateur par boîte :",
-		ColAddress:       "Adresse e-mail", ColLogin: "Nom d'utilisateur",
-		MovAuto:          "Outlook et la plupart des smartphones trouvent souvent les nouveaux réglages tout seuls : indiquez alors votre adresse e-mail et votre mot de passe.",
+		MovUser:          "Nom d'utilisateur",
+		MovUserValue:     "votre adresse e-mail complète",
+		MovBoxes:         "Ces boîtes mail ont déménagé :",
+		MovAuto:          "Vous configurez un nouvel appareil ? Outlook et la plupart des smartphones trouvent souvent les réglages tout seuls : indiquez alors votre adresse e-mail et votre mot de passe.",
 		MovWebmail:       "Vous pouvez aussi lire vos e-mails dans votre navigateur.",
 		MovWebmailButton: "Vers le webmail",
-		MovNotMoved:      "Les contacts et signatures enregistrés dans l'ancien webmail n'ont pas suivi.",
+		MovNotMoved:      "Une boîte mail contenait des contacts, agendas ou signatures ? Vous y trouverez un message séparé avec ces fichiers en pièce jointe et les explications pour les importer.",
 	},
 	"en": {
 		Greeting: "Dear %s,", GreetingNone: "Dear customer,",
@@ -160,11 +210,14 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		Months:   [12]string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"},
 		Weekdays: [7]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"},
 
-		AnnSubject:  "Your email moves to our new platform on %s",
-		AnnHeading:  "Your email moves on %s",
-		AnnIntro:    "On %s we move the mailboxes of %s to the new Xenius mail platform.",
-		AnnKeep:     "Your email addresses, your passwords and all your messages and folders come along. During the move your mail keeps arriving: nothing is lost.",
-		AnnChange:   "After the move your mail app (Outlook, Apple Mail, your phone) needs new settings. We send them to you on the day itself, with the details for each mailbox.",
+		AnnSubject:      "Your email moves to our new platform on %s",
+		AnnHeading:      "Your email moves on %s",
+		AnnIntro:        "On %s we move the mailboxes of %s to the new Xenius mail platform.",
+		AnnKeep:         "Your email addresses, your passwords and all your messages and folders come along. During the move your mail keeps arriving: nothing is lost.",
+		AnnChange:       "Your mail app (Outlook, Apple Mail, your phone) keeps working in most cases: your password comes along. If you set up an app again or want to check its settings, use these details:",
+		AnnWebmail:      "After the move you can read your mail in your browser at %s.",
+		ActNoteMailHost: "If %s already exists as an A or AAAA record, remove that record: the CNAME record above takes its place.",
+
 		AnnOwnDNS:   "Your domain %s uses name servers Xenius does not manage. On %s you therefore change a few DNS records yourself, with whoever manages your DNS. We send you the exact records that morning.",
 		AnnNoAction: "There is nothing you need to do now.",
 
@@ -175,26 +228,32 @@ var mailMoveLanguages = map[string]mailMoveCopy{
 		ActRemIntro:   "We do not see a change to your email records yet. Until they are changed, your mail still arrives on the old server. Could you change these records with whoever manages your DNS?",
 		ActDomain:     "%s (name servers: %s)",
 		ColType:       "Type", ColName: "Name", ColValue: "Value",
-		ActNoteMX:  "Remove the other MX records.",
-		ActNoteSPF: "There may be only one SPF record (a TXT record that starts with v=spf1): replace the existing one with this value.",
-		ActAfter:   "As soon as the records are changed, new mail arrives on the new platform. Mail that still reaches the old server for a while because of caching, we add automatically over the following days. No need to let us know: as soon as we see the change, you get the new settings for your mail app.",
+		ActRemSent:    "On %s we sent you the email records below.",
+		ActSPFSubject: "One more record for the email of %s",
+		ActSPFHeading: "One email record still to change",
+		ActSPFIntro:   "Your email now arrives on the new mail platform: thank you for changing the records. One record is not right yet: the SPF record. Without it, other mail servers may refuse the mail you send or mark it as spam. Could you change it with whoever manages your DNS?",
+		ActSPFAfter:   "No need to let us know: we check ourselves that the record is right.",
+		ActNoteMX:     "Remove the other MX records.",
+		ActNoteSPF:    "There may be only one SPF record (a TXT record that starts with v=spf1): replace the existing one with this value.",
+		ActAfter:      "As soon as the records are changed, new mail arrives on the new platform. Mail that still reaches the old server for a while because of caching, we add automatically over the following days. No need to let us know: as soon as we see the change, you get a confirmation.",
 
-		MovSubject:       "Your email has moved: the new settings for your mail app",
+		MovSubject:       "Your email has moved to the new mail platform",
 		MovHeading:       "Your email has moved",
 		MovDone:          "The mailboxes of %s are now on the new Xenius mail platform. Your email addresses and passwords stayed the same, and all your messages and folders came along.",
-		MovSettings:      "Set up your mail app with these details:",
+		MovSettings:      "Your mail app keeps working in most cases. If you set it up again or want to check it, use these details:",
 		MovIncoming:      "Incoming server (IMAP)",
 		MovOutgoing:      "Outgoing server (SMTP)",
 		MovPassword:      "Password",
 		MovIncomingValue: "%s, port 993, SSL/TLS",
 		MovOutgoingValue: "%s, port 465 (SSL/TLS) or 587 (STARTTLS)",
 		MovPasswordValue: "unchanged",
-		MovLogins:        "Your user name per mailbox:",
-		ColAddress:       "Email address", ColLogin: "User name",
-		MovAuto:          "Outlook and most phones often find the new settings themselves: then enter your email address and password.",
+		MovUser:          "User name",
+		MovUserValue:     "your full email address",
+		MovBoxes:         "These mailboxes moved:",
+		MovAuto:          "Setting up a new device? Outlook and most phones often find the settings themselves: then enter your email address and password.",
 		MovWebmail:       "You can also read your mail in your browser.",
 		MovWebmailButton: "Go to webmail",
-		MovNotMoved:      "Contacts and signatures you kept in the old webmail did not move.",
+		MovNotMoved:      "Did a mailbox have contacts, calendars or signatures? Then it has a separate message with those files attached and how to import them.",
 	},
 }
 
@@ -210,6 +269,30 @@ func (c mailMoveCopy) greeting(name string) string {
 		return fmt.Sprintf(c.Greeting, n)
 	}
 	return c.GreetingNone
+}
+
+// defaultClientHost is the server mail apps use when none is configured.
+const defaultClientHost = "mail.xenius.be"
+
+// settingsRows are the mail app settings: incoming and outgoing server,
+// user name (the full address), password (unchanged).
+func (c mailMoveCopy) settingsRows(host string) [][2]string {
+	if host == "" {
+		host = defaultClientHost
+	}
+	return [][2]string{
+		{c.MovIncoming, fmt.Sprintf(c.MovIncomingValue, host)},
+		{c.MovOutgoing, fmt.Sprintf(c.MovOutgoingValue, host)},
+		{c.MovUser, c.MovUserValue},
+		{c.MovPassword, c.MovPasswordValue},
+	}
+}
+
+// webmailHost is a webmail URL as people read it (no scheme or slash).
+func webmailHost(u string) string {
+	u = strings.TrimSpace(u)
+	u = strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
+	return strings.TrimSuffix(u, "/")
 }
 
 func joinDomains(d []string) string {
@@ -229,12 +312,23 @@ var mailMoveTmpl = template.Must(template.New("mail-move").Parse(`
   <tr><td width="4" style="width:4px;background-color:#F7E788;font-size:0;line-height:0">&nbsp;</td>
   <td style="padding:16px 18px;font-family:Helvetica,Arial,sans-serif;font-size:14px;line-height:1.6;color:#14302d">{{ . }}</td></tr></table>{{ end }}
 
+{{ define "settings" }}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px">
+  {{ range . }}
+  <tr>
+    <td style="padding:8px;border-bottom:1px solid #e2eae8;color:#4a615e">{{ index . 0 }}</td>
+    <td style="padding:8px;border-bottom:1px solid #e2eae8;font-weight:700;color:#062D2A">{{ index . 1 }}</td>
+  </tr>
+  {{ end }}
+</table>{{ end }}
+
 {{ define "announce" }}
 {{ template "head" .Heading }}
 <p style="margin:0 0 14px">{{ .Greeting }}</p>
 <p style="margin:0 0 14px">{{ .Intro }}</p>
 <p style="margin:0 0 14px">{{ .Keep }}</p>
-<p style="margin:0 0 14px">{{ .Change }}</p>
+<p style="margin:0 0 8px">{{ .Change }}</p>
+{{ template "settings" .SettingsRows }}
+{{ if .Webmail }}<p style="margin:0 0 14px">{{ .Webmail }}</p>{{ end }}
 {{ range .OwnDNS }}<p style="margin:0 0 14px;font-weight:700;color:#062D2A">{{ . }}</p>{{ end }}
 {{ if .NoAction }}<p style="margin:0 0 14px">{{ .NoAction }}</p>{{ end }}
 {{ template "sign" .Signoff }}
@@ -261,7 +355,9 @@ var mailMoveTmpl = template.Must(template.New("mail-move").Parse(`
   {{ end }}
 </table>
 {{ end }}
-<p style="margin:0 0 4px;color:#4a615e">{{ .NoteMX }}</p>
+{{ if .NoteMX }}<p style="margin:0 0 4px;color:#4a615e">{{ .NoteMX }}</p>{{ end }}
+{{ if .NoteMailHost }}<p style="margin:0 0 4px;color:#4a615e">{{ .NoteMailHost }}</p>{{ end }}
+
 <p style="margin:0 0 20px;color:#4a615e">{{ .NoteSPF }}</p>
 <p style="margin:0 0 14px">{{ .After }}</p>
 {{ template "sign" .Signoff }}
@@ -272,26 +368,12 @@ var mailMoveTmpl = template.Must(template.New("mail-move").Parse(`
 <p style="margin:0 0 14px">{{ .Greeting }}</p>
 <p style="margin:0 0 20px">{{ .Done }}</p>
 <p style="margin:0 0 8px;font-weight:700;color:#062D2A">{{ .Settings }}</p>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px">
-  {{ range .SettingsRows }}
-  <tr>
-    <td style="padding:8px;border-bottom:1px solid #e2eae8;color:#4a615e">{{ index . 0 }}</td>
-    <td style="padding:8px;border-bottom:1px solid #e2eae8;font-weight:700;color:#062D2A">{{ index . 1 }}</td>
-  </tr>
-  {{ end }}
-</table>
+{{ template "settings" .SettingsRows }}
 {{ if .Mailboxes }}
-<p style="margin:0 0 8px;font-weight:700;color:#062D2A">{{ .Logins }}</p>
+<p style="margin:0 0 8px;font-weight:700;color:#062D2A">{{ .Boxes }}</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;border-collapse:collapse;font-family:Helvetica,Arial,sans-serif;font-size:14px">
-  <tr>
-    <td style="padding:6px 8px;border-bottom:1px solid #e2eae8;font-size:12px;color:#5c7a76">{{ .ColAddress }}</td>
-    <td style="padding:6px 8px;border-bottom:1px solid #e2eae8;font-size:12px;color:#5c7a76">{{ .ColLogin }}</td>
-  </tr>
   {{ range .Mailboxes }}
-  <tr>
-    <td style="padding:8px;border-bottom:1px solid #e2eae8">{{ .Address }}</td>
-    <td style="padding:8px;border-bottom:1px solid #e2eae8;font-family:Menlo,Consolas,monospace;font-size:13px;font-weight:700;color:#062D2A">{{ .Login }}</td>
-  </tr>
+  <tr><td style="padding:6px 8px;border-bottom:1px solid #e2eae8;color:#062D2A">{{ . }}</td></tr>
   {{ end }}
 </table>
 {{ end }}
@@ -330,9 +412,15 @@ func (m MailAnnounce) Render() (Message, error) {
 		own = append(own, fmt.Sprintf(c.AnnOwnDNS, d, date))
 	}
 	noAction := c.AnnNoAction
+	rows := c.settingsRows(m.ClientHost)
+	webmail := ""
+	if u := webmailHost(m.WebmailURL); u != "" {
+		webmail = fmt.Sprintf(c.AnnWebmail, u)
+	}
 	data := map[string]any{
 		"Heading": fmt.Sprintf(c.AnnHeading, date), "Greeting": c.greeting(m.ClientName),
 		"Intro": fmt.Sprintf(c.AnnIntro, date, domains), "Keep": c.AnnKeep, "Change": c.AnnChange,
+		"SettingsRows": rows, "Webmail": webmail,
 		"OwnDNS": own, "NoAction": noAction, "Signoff": c.Signoff,
 	}
 	html, err := render("announce", data["Heading"].(string), data)
@@ -340,7 +428,14 @@ func (m MailAnnounce) Render() (Message, error) {
 		return Message{}, err
 	}
 	var t strings.Builder
-	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n", data["Heading"], data["Greeting"], data["Intro"], c.AnnKeep, c.AnnChange)
+	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n%s\n\n%s\n", data["Heading"], data["Greeting"], data["Intro"], c.AnnKeep, c.AnnChange)
+	for _, r := range rows {
+		fmt.Fprintf(&t, "  %s: %s\n", r[0], r[1])
+	}
+	t.WriteString("\n")
+	if webmail != "" {
+		fmt.Fprintf(&t, "%s\n\n", webmail)
+	}
 	for _, o := range own {
 		fmt.Fprintf(&t, "%s\n\n", o)
 	}
@@ -368,21 +463,40 @@ func (m MailDNSAction) Render() (Message, error) {
 		}
 		doms = append(doms, dom{Title: fmt.Sprintf(c.ActDomain, d.Domain, ns), Records: d.Records})
 	}
-	subject, intro := c.ActSubject, c.ActIntro
-	if m.Reminder {
+	subject, heading, intro, noteMX, after := c.ActSubject, c.ActHeading, c.ActIntro, c.ActNoteMX, c.ActAfter
+	switch {
+	case m.SPFOnly:
+		subject, heading, intro, noteMX, after = c.ActSPFSubject, c.ActSPFHeading, c.ActSPFIntro, "", c.ActSPFAfter
+	case m.Reminder:
 		subject, intro = c.ActRemSubject, c.ActRemIntro
+		if !m.SentOn.IsZero() {
+			intro = fmt.Sprintf(c.ActRemSent, c.longDate(m.SentOn)) + " " + intro
+		}
+	}
+	var mailHosts []string
+	for _, d := range m.Domains {
+		for _, r := range d.Records {
+			if r.Type == "CNAME" && strings.HasPrefix(r.Name, "mail.") {
+				mailHosts = append(mailHosts, r.Name)
+			}
+		}
+	}
+	noteMailHost := ""
+	if len(mailHosts) > 0 {
+		noteMailHost = fmt.Sprintf(c.ActNoteMailHost, joinDomains(mailHosts))
 	}
 	data := map[string]any{
-		"Heading": c.ActHeading, "Greeting": c.greeting(m.ClientName), "Intro": intro, "Domains": doms,
+		"NoteMailHost": noteMailHost,
+		"Heading":      heading, "Greeting": c.greeting(m.ClientName), "Intro": intro, "Domains": doms,
 		"ColType": c.ColType, "ColName": c.ColName, "ColValue": c.ColValue,
-		"NoteMX": c.ActNoteMX, "NoteSPF": c.ActNoteSPF, "After": c.ActAfter, "Signoff": c.Signoff,
+		"NoteMX": noteMX, "NoteSPF": c.ActNoteSPF, "After": after, "Signoff": c.Signoff,
 	}
-	html, err := render("action", c.ActHeading, data)
+	html, err := render("action", heading, data)
 	if err != nil {
 		return Message{}, err
 	}
 	var t strings.Builder
-	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n", c.ActHeading, data["Greeting"], intro)
+	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n", heading, data["Greeting"], intro)
 	for _, d := range doms {
 		fmt.Fprintf(&t, "%s\n", d.Title)
 		for _, r := range d.Records {
@@ -390,7 +504,14 @@ func (m MailDNSAction) Render() (Message, error) {
 		}
 		t.WriteString("\n")
 	}
-	fmt.Fprintf(&t, "- %s\n- %s\n\n%s\n\n%s\n\nXenius BV\n", c.ActNoteMX, c.ActNoteSPF, c.ActAfter, c.Signoff)
+	if noteMX != "" {
+		fmt.Fprintf(&t, "- %s\n", noteMX)
+	}
+	if noteMailHost != "" {
+		fmt.Fprintf(&t, "- %s\n", noteMailHost)
+	}
+
+	fmt.Fprintf(&t, "- %s\n\n%s\n\n%s\n\nXenius BV\n", c.ActNoteSPF, after, c.Signoff)
 	return Message{To: m.To, Subject: fmt.Sprintf(subject, joinDomains(names)), HTML: html, Text: t.String()}, nil
 }
 
@@ -400,19 +521,15 @@ func (m MailMoved) Render() (Message, error) {
 		return Message{}, fmt.Errorf("domains and the mail server name are needed")
 	}
 	c := mailMoveCopyFor(m.Language)
-	rows := [][2]string{
-		{c.MovIncoming, fmt.Sprintf(c.MovIncomingValue, m.ClientHost)},
-		{c.MovOutgoing, fmt.Sprintf(c.MovOutgoingValue, m.ClientHost)},
-		{c.MovPassword, c.MovPasswordValue},
-	}
+	rows := c.settingsRows(m.ClientHost)
 	webmail := m.WebmailURL
 	if webmail != "" && !strings.HasPrefix(webmail, "https://") && !strings.HasPrefix(webmail, "http://") {
 		webmail = "https://" + webmail
 	}
 	data := map[string]any{
 		"Heading": c.MovHeading, "Greeting": c.greeting(m.ClientName), "Done": fmt.Sprintf(c.MovDone, joinDomains(m.Domains)),
-		"Settings": c.MovSettings, "SettingsRows": rows, "Logins": c.MovLogins, "Mailboxes": m.Mailboxes,
-		"ColAddress": c.ColAddress, "ColLogin": c.ColLogin, "Auto": c.MovAuto, "Webmail": c.MovWebmail,
+		"Settings": c.MovSettings, "SettingsRows": rows, "Boxes": c.MovBoxes, "Mailboxes": m.Mailboxes,
+		"Auto": c.MovAuto, "Webmail": c.MovWebmail,
 		"WebmailURL": webmail, "WebmailButton": c.MovWebmailButton, "NotMoved": c.MovNotMoved, "Signoff": c.Signoff,
 	}
 	html, err := render("moved", c.MovHeading, data)
@@ -425,9 +542,9 @@ func (m MailMoved) Render() (Message, error) {
 		fmt.Fprintf(&t, "  %s: %s\n", r[0], r[1])
 	}
 	if len(m.Mailboxes) > 0 {
-		fmt.Fprintf(&t, "\n%s\n", c.MovLogins)
+		fmt.Fprintf(&t, "\n%s\n", c.MovBoxes)
 		for _, b := range m.Mailboxes {
-			fmt.Fprintf(&t, "  %s: %s\n", b.Address, b.Login)
+			fmt.Fprintf(&t, "  %s\n", b)
 		}
 	}
 	fmt.Fprintf(&t, "\n%s\n\n%s", c.MovAuto, c.MovWebmail)

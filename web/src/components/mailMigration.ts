@@ -41,8 +41,18 @@ export const PHASE: Record<MovePhase, { label: string; color: ChipColor }> = {
   WAITING_DNS: { label: "Waiting for customer DNS", color: "warning" },
   CATCHING_UP: { label: "Switched, catching up", color: "info" },
   MOVED: { label: "Moved", color: "success" },
-  ROLLED_BACK: { label: "Switch undone", color: "error" },
+  ROLLED_BACK: { label: "Back on cPanel", color: "warning" },
+  STOPPED: { label: "Move stopped", color: "default" },
 };
+
+/** Days since the customer got the records to set, for a move that waits for them (null otherwise). */
+export function daysWaiting(phase: MovePhase, actionMailAt: string | null): number | null {
+  if (phase !== "WAITING_DNS" || !actionMailAt) return null;
+  return Math.floor((Date.now() - new Date(actionMailAt).getTime()) / 86400000);
+}
+
+/** From this many days without the customer's change, an operator calls them. */
+export const OVERDUE_DAYS = 21;
 
 /** A mutation on one account's move that refreshes the views and says how it went. */
 function useMoveAction<T>(fn: (arg: T) => Promise<unknown>, ok: string) {
@@ -50,19 +60,28 @@ function useMoveAction<T>(fn: (arg: T) => Promise<unknown>, ok: string) {
   const toast = useToast();
   return useMutation({
     mutationFn: fn,
-    onSuccess: () => {
-      toast("ok", ok);
+    onSuccess: () => toast("ok", ok),
+    onError: (e: Error) => toast("error", e.message),
+    // Also after an error: a revert can have done part of its work.
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["mail-accounts"] });
       qc.invalidateQueries({ queryKey: ["mail-account"] });
       qc.invalidateQueries({ queryKey: ["mail-hashes"] });
     },
-    onError: (e: Error) => toast("error", e.message),
   });
 }
 
 export const useMailSwitchNow = () => useMoveAction((id: number) => api.mailSwitchNow(id), "Switch set to now: it starts within a minute, after its checks");
-export const useMailUndoSwitch = () => useMoveAction((id: number) => api.mailUndoSwitch(id), "Switch undone: records and cPanel routing are back");
+export const useMailRevert = () =>
+  useMoveAction(
+    (a: { id: number; notify: boolean }) => api.mailRevert(a.id, a.notify),
+    "Reverted to cPanel: the mail that arrived in CP4 since the switch is being copied back",
+  );
 export const useMailRemind = () => useMoveAction((id: number) => api.mailRemind(id), "Reminder sent");
+export const useMailStopWaiting = () =>
+  useMoveAction((id: number) => api.mailStopWaiting(id), "Stopped waiting: those domains stay on cPanel (plan the move again to restart)");
+export const useMailHandover = () =>
+  useMoveAction((id: number) => api.mailHandover(id), "Started: each copied mailbox gets its message; the result shows per mailbox in a minute");
 export const useMailOrg = () =>
   useMoveAction((a: { id: number; org: number }) => api.mailOrg(a.id, a.org), "Organisation chosen: create the mailboxes again to use it");
 export const useHashLoaded = () => useMoveAction((server: string) => api.mailHashLoaded(server), "Hash file confirmed loaded");

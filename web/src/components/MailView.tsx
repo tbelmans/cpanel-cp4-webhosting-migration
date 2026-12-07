@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Accordion from "@mui/material/Accordion";
 import AccordionDetails from "@mui/material/AccordionDetails";
@@ -20,8 +20,6 @@ import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
 import TableSortLabel from "@mui/material/TableSortLabel";
 import TextField from "@mui/material/TextField";
-import ToggleButton from "@mui/material/ToggleButton";
-import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { api } from "../api";
@@ -30,6 +28,10 @@ import { fmtBytes, fmtDate, fmtShortDate } from "../format";
 import { StatusBadge } from "./StatusBadge";
 import { quotaText, useMailScan, useMailServers } from "./mail";
 import { MailAccounts } from "./MailAccounts";
+import { MailAccountDrawer } from "./MailAccountDrawer";
+
+/** The tabs of the mail section. */
+export type MailTab = "domains" | "accounts";
 
 type SortKey = "domain" | "mailboxes" | "quota" | "used";
 
@@ -99,10 +101,14 @@ function ServerCard({ s, selected, onSelect }: { s: MailServer; selected: boolea
  * servers; nothing is changed on them. The totals of all servers are in
  * the page's header (MailKpiBar).
  */
-export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
+export function MailView({ tab, server, onServer }: { tab: MailTab; server: string | null; onServer: (server: string) => void }) {
   const { servers: list, isError, isLoading, error } = useMailServers();
   const scan = useMailScan();
-  const [chosen, setChosen] = useState<string | null>(null);
+  const chosen = server;
+  const setChosen = onServer;
+  // An account opened from a domain row; another tab or server closes it.
+  const [openAccount, setOpenAccount] = useState<number | null>(null);
+  useEffect(() => setOpenAccount(null), [tab, server]);
   const current: MailServer | undefined = list.find((s) => s.server === chosen) ?? list.find((s) => s.mailboxes > 0) ?? list[0];
 
   const domains = useQuery({
@@ -111,7 +117,7 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
     enabled: !!current,
     refetchInterval: false,
   });
-  const [view, setView] = useState<"domains" | "accounts">("domains");
+  const view = tab;
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "mailboxes", desc: true });
   const rows = useMemo(() => {
@@ -174,10 +180,6 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
               </Typography>
             </Box>
             <Stack direction="row" useFlexGap sx={{ gap: 1.5, alignItems: "center", flexWrap: "wrap" }}>
-              <ToggleButtonGroup size="small" exclusive value={view} onChange={(_, v) => v && setView(v)} aria-label="Show">
-                <ToggleButton value="domains">Domains</ToggleButton>
-                <ToggleButton value="accounts">Accounts: migrate</ToggleButton>
-              </ToggleButtonGroup>
               {current.scannedAt && view === "domains" && (
                 <TextField
                   size="small"
@@ -215,7 +217,7 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
           {!current.scannedAt ? (
             <Alert severity="info">Use “Scan {current.server}” to read its mailboxes.</Alert>
           ) : view === "accounts" ? (
-            <MailAccounts server={current.server} onOpenJob={onOpen} />
+            <MailAccounts server={current.server} />
           ) : (
             <>
               <TableContainer component={Paper} variant="outlined">
@@ -232,7 +234,13 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
                   </TableHead>
                   <TableBody>
                     {rows.map((d) => (
-                      <TableRow key={d.cpanelUser + "/" + d.domain} hover={!!d.jobId} onClick={() => d.jobId && onOpen(d.jobId)} sx={{ cursor: d.jobId ? "pointer" : "default" }}>
+                      <TableRow
+                        key={d.cpanelUser + "/" + d.domain}
+                        hover={!!d.jobId}
+                        onClick={() => d.jobId && setOpenAccount(d.jobId)}
+                        sx={{ cursor: d.jobId ? "pointer" : "default" }}
+                        title={d.jobId ? "Open the account's mail migration" : undefined}
+                      >
                         <TableCell sx={{ fontWeight: 600 }}>
                           <Tooltip title={d.mx ? `MX: ${d.mx}` : ""} placement="right">
                             <span>{d.domain}</span>
@@ -340,6 +348,7 @@ export function MailView({ onOpen }: { onOpen: (id: number) => void }) {
           )}
         </Box>
       )}
+      <MailAccountDrawer id={openAccount} onClose={() => setOpenAccount(null)} />
     </Box>
   );
 }

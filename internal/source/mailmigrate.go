@@ -16,7 +16,10 @@ import (
 )
 
 // The mail migration's view of one cPanel account: what it has on the mail
-// domains whose MX points at its server. MailInventoryCommand only reads,
+// domains whose MX points at its server. The commands run as root, but the
+// files in the account's home are the customer's: they are read as the
+// account (runuser), so a symlink to a file the account may not read is
+// refused by the kernel. MailInventoryCommand only reads,
 // and it never prints a password hash: of each mailbox's hash it gives the
 // kind (sha512, md5, locked, …). The hashes themselves are read by
 // MailHashCommand, whose output goes into the hash file and nowhere else.
@@ -46,7 +49,7 @@ while IFS= read -r d; do
   [ -n "$d" ] || continue
   printf '#domain\t%s\n' "$d"
   if [ -f "$home/etc/$d/shadow" ]; then
-    awk -F: -v d="$d" '$1 != "" { p = $2; k = "other"
+    runuser -u "$u" -- awk -F: -v d="$d" '$1 != "" { p = $2; k = "other"
       if (p == "") k = "empty"; else if (p ~ /^[!*]/ || p ~ /^LOCK/) k = "locked"
       else if (p ~ /^\$6\$/) k = "sha512"; else if (p ~ /^\$5\$/) k = "sha256"; else if (p ~ /^\$1\$/) k = "md5"
       printf "#hash\t%s@%s\t%s\n", $1, d, k }' "$home/etc/$d/shadow" 2>/dev/null
@@ -67,10 +70,10 @@ while IFS= read -r d; do
 done
 if [ -d "$home/.autorespond" ]; then
   for f in "$home/.autorespond"/*@*; do
-    [ -f "$f" ] || continue
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
     case "$f" in *.json|*.conf) continue ;; esac
-    printf '#auto\t%s\t%s\t' "$(basename "$f")" "$(head -c 65536 "$f" | base64 | tr -d '\n')"
-    if [ -f "$f.json" ]; then tr -d '\n' < "$f.json"; fi
+    printf '#auto\t%s\t%s\t' "$(basename "$f")" "$(runuser -u "$u" -- head -c 65536 -- "$f" 2>/dev/null | base64 | tr -d '\n')"
+    if [ -f "$f.json" ] && [ ! -L "$f.json" ]; then runuser -u "$u" -- cat -- "$f.json" 2>/dev/null | tr -d '\n'; fi
     echo
   done
 fi
@@ -257,9 +260,10 @@ func ParseMailInventory(out string, domains []string, now time.Time) (*MailInven
 	for _, d := range sortedKeys(lists) {
 		needs = append(needs, fmt.Sprintf("Mailing list(s) on %s: %s; CP4 has no mailing lists", d, strings.Join(lists[d], ", ")))
 	}
-	if len(rcube) > 0 {
-		needs = append(needs, fmt.Sprintf("Webmail contacts and settings (Roundcube) of %d mailbox(es) stay on cPanel: %s", len(rcube), strings.Join(rcube, ", ")))
-	}
+	// Roundcube's contacts, calendars and signatures go along after the
+	// switch, as files in a message in the mailbox (the handover); only its
+	// other settings stay behind, which nobody has to act on.
+	_ = rcube
 	inv.NeedsPerson = dedupe(needs)
 	return inv, nil
 }
@@ -521,7 +525,7 @@ while IFS="$t" read -r u d; do
   [ -n "$u" ] && [ -n "$d" ] || continue
   home=$(getent passwd "$u" | cut -d: -f6)
   if [ -z "$home" ] || [ ! -f "$home/etc/$d/shadow" ]; then printf '#missing\t%s\t%s\n' "$u" "$d"; continue; fi
-  awk -F: -v d="$d" '$1 != "" && $2 ~ /^\$[156]\$/ { printf "%s@%s:%s\n", $1, d, $2 }' "$home/etc/$d/shadow" 2>/dev/null
+  runuser -u "$u" -- awk -F: -v d="$d" '$1 != "" && $2 ~ /^\$[156]\$/ { printf "%s@%s:%s\n", $1, d, $2 }' "$home/etc/$d/shadow" 2>/dev/null
 done
 `
 

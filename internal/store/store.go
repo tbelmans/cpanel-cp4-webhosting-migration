@@ -478,6 +478,23 @@ func Open(db *sql.DB) (*Store, error) {
 		// when its mail domains belong to another organisation of the same
 		// customer than the hosting client.
 		{"migration_mail_jobs", "mail_org", "ADD COLUMN mail_org INT NOT NULL DEFAULT 0"},
+		{"migration_mailboxes", "handover_at", "ADD COLUMN handover_at DATETIME NULL AFTER copied_at"},
+		{"migration_mail_jobs", "reminders", "ADD COLUMN reminders INT NOT NULL DEFAULT 0"},
+		{"migration_mail_jobs", "alert", "ADD COLUMN alert TEXT NULL"},
+		{"migration_mail_switch", "routed_at", "ADD COLUMN routed_at DATETIME NULL"},
+		{"migration_mail_switch", "stopped_at", "ADD COLUMN stopped_at DATETIME NULL"},
+		{"migration_mail_switch", "moved_mail_at", "ADD COLUMN moved_mail_at DATETIME NULL"},
+		{"migration_mail_switch", "mx_state", "ADD COLUMN mx_state VARCHAR(16) NOT NULL DEFAULT ''"},
+		{"migration_mail_switch", "mx_checked_at", "ADD COLUMN mx_checked_at DATETIME NULL"},
+		{"migration_mail_switch", "ns_checked_at", "ADD COLUMN ns_checked_at DATETIME NULL"},
+		{"migration_mail_switch", "spf_mail_at", "ADD COLUMN spf_mail_at DATETIME NULL"},
+		{"migration_mail_switch", "proxy_at", "ADD COLUMN proxy_at DATETIME NULL"},
+		{"migration_mail_switch", "proxy_note", "ADD COLUMN proxy_note VARCHAR(500) NOT NULL DEFAULT ''"},
+		{"migration_mail_switch", "back_copies", "ADD COLUMN back_copies INT NOT NULL DEFAULT 0"},
+		{"migration_mail_switch", "back_copy_at", "ADD COLUMN back_copy_at DATETIME NULL"},
+		{"migration_mail_switch", "back_note", "ADD COLUMN back_note VARCHAR(500) NOT NULL DEFAULT ''"},
+		{"migration_mail_switch", "mx_back_at", "ADD COLUMN mx_back_at DATETIME NULL"},
+		{"migration_mailboxes", "handover_note", "ADD COLUMN handover_note VARCHAR(500) NOT NULL DEFAULT '' AFTER handover_at"},
 	} {
 		var n int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns
@@ -1069,7 +1086,7 @@ func (s *Store) Reopen(id int) (bool, error) {
 func (s *Store) MarkDNSDone(id int) (bool, error) {
 	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'DNS_UPDATED', next_step = 'DONE', failed_step = '',
 		error_code = '', error_message = NULL, completed_at = NOW(), selected = 0
-		WHERE id = ? AND removed_at IS NULL AND status IN ('DNS_MANUAL_REQUIRED', 'VERIFIED')`, id)
+		WHERE id = ? AND removed_at IS NULL AND (status IN ('DNS_MANUAL_REQUIRED', 'VERIFIED') OR (status = 'FAILED' AND next_step = 'DNS'))`, id)
 	if err != nil {
 		return false, err
 	}
@@ -1202,19 +1219,23 @@ func untouched(status, failedStep string) bool {
 // back on the list once the exclusion is lifted.
 func (s *Store) ReconcileActive(active, excluded map[int]bool) (Reconciled, error) {
 	var r Reconciled
-	rows, err := s.db.Query(`SELECT id, hosting_id, status, failed_step, removed_at IS NOT NULL, removed_reason FROM migration_jobs`)
+	// A mail migration counts as started too: an account with only mail
+	// has a website job that stays PENDING.
+	rows, err := s.db.Query(`SELECT j.id, j.hosting_id, j.status, j.failed_step, j.removed_at IS NOT NULL, j.removed_reason,
+			COALESCE(mj.status, 'MAIL_PENDING') <> 'MAIL_PENDING' OR COALESCE(mj.phase, '') NOT IN ('', 'STOPPED', 'ROLLED_BACK')
+		FROM migration_jobs j LEFT JOIN migration_mail_jobs mj ON mj.job_id = j.id`)
 	if err != nil {
 		return r, err
 	}
 	type row struct {
 		id, hosting       int
 		status, step, why string
-		removed           bool
+		removed, mail     bool
 	}
 	var all []row
 	for rows.Next() {
 		var x row
-		if err := rows.Scan(&x.id, &x.hosting, &x.status, &x.step, &x.removed, &x.why); err != nil {
+		if err := rows.Scan(&x.id, &x.hosting, &x.status, &x.step, &x.removed, &x.why, &x.mail); err != nil {
 			rows.Close()
 			return r, err
 		}
@@ -1233,7 +1254,7 @@ func (s *Store) ReconcileActive(active, excluded map[int]bool) (Reconciled, erro
 		}
 		warning := reason + "; kept on the list because its migration has started"
 		switch {
-		case !x.removed && out && untouched(x.status, x.step):
+		case !x.removed && out && untouched(x.status, x.step) && !x.mail:
 			res, err := s.db.Exec(`UPDATE migration_jobs SET removed_at = NOW(), removed_reason = ?, selected = 0
 				WHERE id = ? AND removed_at IS NULL AND (status = 'PENDING' OR (status = 'FAILED' AND failed_step = 'DISCOVER'))`,
 				reason, x.id)

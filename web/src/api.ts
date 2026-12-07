@@ -114,12 +114,16 @@ export const api = {
   mailHashLoaded: (server: string) => post<{ server: string; loadedAt: string }>("/mail/hash-loaded", { server }),
   /** Move an account's switch to now (after the same checks). */
   mailSwitchNow: (id: number) => post<{ id: number }>("/mail/switch", { id }),
-  /** Put the mail records and cPanel's routing back as before the switch. */
-  mailUndoSwitch: (id: number) => post<{ id: number }>("/mail/undo-switch", { id }),
+  /** Put the account's mail back on cPanel, keeping the mailboxes in CP4: what arrived there since the switch is copied back. notify mails the customer. */
+  mailRevert: (id: number, notify: boolean) => post<{ id: number }>("/mail/revert", { id, notify }),
+  /** Put the message with contacts, calendars and signatures into the account's copied mailboxes now (in the background). */
+  mailHandover: (id: number) => post<{ started: boolean }>("/mail/handover", { id }),
+  /** Stop waiting for the customer's records: the domains not switched stay on cPanel. */
+  mailStopWaiting: (id: number) => post<{ id: number; domains: string[] | null }>("/mail/stop-waiting", { id }),
   /** Send the reminder of the records to set. */
   mailRemind: (id: number) => post<{ id: number }>("/mail/remind", { id }),
   /** One of the move's mails for an account, rendered but not sent. */
-  mailPreview: (id: number, mail: "announce" | "action" | "moved", lang: string, at?: string) => {
+  mailPreview: (id: number, mail: "announce" | "action" | "moved" | "handover" | "reverted", lang: string, at?: string) => {
     const p = new URLSearchParams({ mail, lang });
     if (at) p.set("at", at);
     return request<MailPreview>(`/mail/accounts/${id}/preview?${p.toString()}`);
@@ -152,7 +156,8 @@ export const api = {
   /** Make a closed job an ordinary failed one again. */
   reopen: (id: number) => post<{ job: Job }>(`/jobs/${id}/reopen`),
   approve: (id: number) => post<{ job: Job }>(`/jobs/${id}/approve`),
-  dnsDone: (id: number) => post<{ job: Job }>(`/jobs/${id}/dns-done`),
+  /** Mark DNS as updated by hand. Without force the server first checks that the domain points at the CP4 server (HTTP 428 when not). */
+  dnsDone: (id: number, force = false) => post<{ job: Job }>(`/jobs/${id}/dns-done`, force ? { force } : {}),
   /** Point the domain at CP4 in the CP4 zone now (Xenius nameservers only). */
   dnsUpdate: (id: number) => post<{ job: Job }>(`/jobs/${id}/dns-update`),
   dnsInstructions: (id: number) => request<{ text: string }>(`/jobs/${id}/dns-instructions`),

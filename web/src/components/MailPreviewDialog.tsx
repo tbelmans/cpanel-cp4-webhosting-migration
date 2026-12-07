@@ -13,12 +13,14 @@ import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
 import Typography from "@mui/material/Typography";
 import { api } from "../api";
 
-export type MoveMail = "announce" | "action" | "moved";
+export type MoveMail = "announce" | "action" | "moved" | "handover" | "reverted";
 
 const TITLES: Record<MoveMail, string> = {
   announce: "Announcement",
   action: "Records to set (own DNS)",
   moved: "Moved: the new settings",
+  handover: "Contacts, calendars and signatures (example content)",
+  reverted: "Back on cPanel: the revert",
 };
 
 /** One of the mail move's customer mails, as the customer would get it. Nothing is sent. */

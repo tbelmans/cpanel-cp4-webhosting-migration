@@ -59,9 +59,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/mail/plan", s.mailPlan)
 	mux.HandleFunc("POST /api/mail/hash-loaded", s.mailHashLoaded)
 	mux.HandleFunc("POST /api/mail/switch", s.mailSwitchNow)
-	mux.HandleFunc("POST /api/mail/undo-switch", s.mailUndoSwitch)
+	mux.HandleFunc("POST /api/mail/revert", s.mailRevert)
 	mux.HandleFunc("POST /api/mail/remind", s.mailRemind)
+	mux.HandleFunc("POST /api/mail/stop-waiting", s.mailStopWaiting)
 	mux.HandleFunc("GET /api/mail/accounts/{id}/preview", s.mailPreview)
+	mux.HandleFunc("POST /api/mail/handover", s.mailHandover)
 	mux.HandleFunc("GET /api/mail/ssh", s.mailSSH)
 	mux.HandleFunc("POST /api/mail/ssh-check", s.mailSSHCheck)
 	mux.HandleFunc("GET /api/mail/hashes", s.mailHashes)
@@ -538,6 +540,35 @@ func (s *Server) mailCopy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"queued": n})
 }
 
+// mailHandover puts the handover message (contacts, calendars, signatures
+// from cPanel) into an account's copied mailboxes now, in the background.
+// Mailboxes that have it already are skipped.
+func (s *Server) mailHandover(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID int `json:"id"`
+	}
+	if err := decode(r, &body); err != nil || body.ID <= 0 {
+		writeErr(w, http.StatusBadRequest, "id must name an account")
+		return
+	}
+	if s.wk.DryRun() {
+		writeErr(w, http.StatusConflict, "dry run is on: nothing is put in the mailboxes")
+		return
+	}
+	if _, err := s.st.Get(body.ID); err != nil {
+		s.fail(w, err)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		if err := s.wk.HandOverNow(ctx, body.ID); err != nil {
+			log.Printf("handover of job %d: %v", body.ID, err)
+		}
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"started": true})
+}
+
 // mailOrg sets the CP4 organisation for an account's mail. Only an
 // organisation that one of the account's mail domains belongs to (as the
 // last run found) can be chosen, or 0 for the hosting client's.
@@ -692,7 +723,9 @@ func (s *Server) mailSwitchNow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "dry run is on: nothing is switched")
 		return
 	}
-	if err := s.wk.SwitchMailNow(id); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+	if err := s.wk.SwitchMailNow(ctx, id); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -700,19 +733,33 @@ func (s *Server) mailSwitchNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id})
 }
 
-// mailUndoSwitch puts an account's mail records and cPanel's routing back.
-func (s *Server) mailUndoSwitch(w http.ResponseWriter, r *http.Request) {
-	id, ok := s.mailMoveID(w, r)
-	if !ok {
+// mailRevert puts an account's mail back on cPanel, keeping its mailboxes
+// in CP4: what arrived there since the switch is copied back. notify mails
+// the customer.
+func (s *Server) mailRevert(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID     int  `json:"id"`
+		Notify bool `json:"notify"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if _, err := s.st.Get(body.ID); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if s.wk.DryRun() {
+		writeErr(w, http.StatusConflict, "dry run is on: nothing is reverted")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-	if err := s.wk.UndoMailSwitch(ctx, id); err != nil {
+	if err := s.wk.RevertMail(ctx, body.ID, body.Notify); err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": id})
+	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID})
 }
 
 // mailRemind sends the reminder of the records to set now.
@@ -728,6 +775,22 @@ func (s *Server) mailRemind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id})
+}
+
+// mailStopWaiting stops an account's move for the domains that have not
+// switched: their mail stays on cPanel (an operator's call when the
+// customer does not change their records).
+func (s *Server) mailStopWaiting(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.mailMoveID(w, r)
+	if !ok {
+		return
+	}
+	domains, err := s.wk.StopWaiting(id)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "domains": domains})
 }
 
 // mailPreview renders one of the move's mails for an account, without
@@ -764,6 +827,8 @@ func (s *Server) mailPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	var m mail.Message
 	switch q.Get("mail") {
+	case "handover":
+		m, err = s.wk.HandoverPreview(job, q.Get("lang"))
 	case "announce":
 		at, perr := time.ParseInLocation("2006-01-02T15:04", q.Get("at"), time.Local)
 		if perr != nil {
@@ -784,9 +849,23 @@ func (s *Server) mailPreview(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		m, err = s.wk.MailDNSActionMail(ctx, job, own, q.Get("reminder") == "1")
 	case "moved":
-		m, err = s.wk.MovedMail(job)
+		m, err = s.wk.MovedMail(job, nil)
+	case "reverted":
+		ex := sws
+		if !slices.ContainsFunc(sws, func(sw store.MailSwitch) bool { return sw.SwitchedAt != nil }) {
+			// Nothing switched (yet): as if every domain had, today.
+			now := time.Now()
+			ex = nil
+			for _, sw := range sws {
+				sw.SwitchedAt = &now
+				ex = append(ex, sw)
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		m, err = s.wk.RevertedMail(ctx, job, ex)
 	default:
-		writeErr(w, http.StatusBadRequest, "mail must be announce, action or moved")
+		writeErr(w, http.StatusBadRequest, "mail must be announce, action, moved, handover or reverted")
 		return
 	}
 	if err != nil {
@@ -849,7 +928,7 @@ func (s *Server) mailHashes(w http.ResponseWriter, r *http.Request) {
 	out := []map[string]any{}
 	for _, name := range s.wk.MailServers() {
 		path, _ := s.wk.HashFilePath(name)
-		row := map[string]any{"server": name, "path": path, "at": nil, "count": 0, "leftOut": 0, "error": "", "loadedAt": nil}
+		row := map[string]any{"server": name, "path": path, "at": nil, "checkedAt": nil, "count": 0, "leftOut": 0, "error": "", "loadedAt": nil}
 		if t, ok, err := s.st.HashLoaded(name); err == nil && ok {
 			row["loadedAt"] = t
 		}
@@ -858,6 +937,9 @@ func (s *Server) mailHashes(w http.ResponseWriter, r *http.Request) {
 			return
 		} else if ok {
 			row["at"], row["count"], row["leftOut"], row["error"] = h.At, h.Count, h.LeftOut, h.Error
+			if !h.CheckedAt.IsZero() {
+				row["checkedAt"] = h.CheckedAt
+			}
 		}
 		out = append(out, row)
 	}
@@ -887,7 +969,7 @@ func (s *Server) mailHashesWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path, _ := s.wk.HashFilePath(body.Server)
-	writeJSON(w, http.StatusOK, map[string]any{"server": body.Server, "path": path, "at": h.At, "count": h.Count, "leftOut": h.LeftOut})
+	writeJSON(w, http.StatusOK, map[string]any{"server": body.Server, "path": path, "at": h.At, "checkedAt": h.CheckedAt, "count": h.Count, "leftOut": h.LeftOut})
 }
 
 // exportFinishedDomains is a text file with the domain of every finished
@@ -1130,9 +1212,11 @@ func (s *Server) dnsDone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	done, err := s.st.MarkDNSDone(id)
-	if err != nil {
-		s.fail(w, err)
+	var body struct {
+		Force bool `json:"force"` // mark it although the DNS does not point at CP4 (yet)
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	job, err := s.st.Get(id)
@@ -1140,8 +1224,27 @@ func (s *Server) dnsDone(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if !body.Force && job.TargetServerIP != "" {
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		bad := s.wk.DNSNotOnTarget(ctx, job)
+		cancel()
+		if len(bad) > 0 {
+			// 428: the dashboard asks the operator before forcing it.
+			writeErr(w, http.StatusPreconditionRequired, fmt.Sprintf("the DNS does not point at the CP4 server (%s) yet: %s", job.TargetServerIP, strings.Join(bad, "; ")))
+			return
+		}
+	}
+	done, err := s.st.MarkDNSDone(id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if job, err = s.st.Get(id); err != nil {
+		s.fail(w, err)
+		return
+	}
 	if !done {
-		writeErr(w, http.StatusConflict, "job is "+job.Status+"; only DNS_MANUAL_REQUIRED or VERIFIED jobs can be marked")
+		writeErr(w, http.StatusConflict, "job is "+job.Status+"; only jobs waiting for DNS (DNS_MANUAL_REQUIRED, VERIFIED) or failed in their DNS step can be marked")
 		return
 	}
 	_ = s.st.AddEvent(id, "info", "OPERATOR", "DNS marked as updated by hand")
@@ -1551,7 +1654,7 @@ func (s *Server) dnsEmailJob(w http.ResponseWriter, r *http.Request) (*store.Job
 	return job, true
 }
 
-func (s *Server) dnsChangeMail(job *store.Job, to, lang string) (mail.Message, string, string, error) {
+func (s *Server) dnsChangeMail(ctx context.Context, job *store.Job, to, lang string) (mail.Message, string, string, error) {
 	if to == "" {
 		to = job.ClientEmail
 	}
@@ -1562,6 +1665,7 @@ func (s *Server) dnsChangeMail(job *store.Job, to, lang string) (mail.Message, s
 	m, err := mail.DNSChange{
 		To: to, ClientName: job.ClientName, Domain: job.Domain, Nameservers: job.Nameservers,
 		TargetIP: job.TargetServerIP, PreviewURL: job.CP4DemoURL, Language: lang, Hosts: worker.PendingHosts(job),
+		KeepMail: s.wk.WebsiteKeepMail(ctx, job), MailMove: s.wk.MailMoveOf(job.ID, job.Domain),
 	}.Render()
 	return m, to, lang, err
 }
@@ -1571,7 +1675,7 @@ func (s *Server) dnsEmailPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	m, to, lang, err := s.dnsChangeMail(job, r.URL.Query().Get("to"), r.URL.Query().Get("lang"))
+	m, to, lang, err := s.dnsChangeMail(r.Context(), job, r.URL.Query().Get("to"), r.URL.Query().Get("lang"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1598,7 +1702,7 @@ func (s *Server) dnsEmailSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m, to, lang, err := s.dnsChangeMail(job, strings.TrimSpace(body.To), body.Language)
+	m, to, lang, err := s.dnsChangeMail(r.Context(), job, strings.TrimSpace(body.To), body.Language)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

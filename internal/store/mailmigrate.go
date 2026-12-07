@@ -88,6 +88,8 @@ const mailboxesSchema = `CREATE TABLE IF NOT EXISTS migration_mailboxes (
 	src_bytes        BIGINT UNSIGNED NOT NULL DEFAULT 0,
 	dst_bytes        BIGINT UNSIGNED NOT NULL DEFAULT 0,
 	copied_at        DATETIME     NULL,
+	handover_at      DATETIME     NULL,
+	handover_note    VARCHAR(500) NOT NULL DEFAULT '',
 	updated_at       DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 	PRIMARY KEY (job_id, address)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`
@@ -272,6 +274,11 @@ type MailboxRow struct {
 	SrcBytes    int64      `json:"srcBytes"`
 	DstBytes    int64      `json:"dstBytes"`
 	CopiedAt    *time.Time `json:"copiedAt"`
+	// The handover message (contacts, calendars and signatures from
+	// cPanel), put in the mailbox after the switch: when, and what it held
+	// or why it failed. HandoverAt stays empty until it is done.
+	HandoverAt   *time.Time `json:"handoverAt"`
+	HandoverNote string     `json:"handoverNote"`
 }
 
 // ForwarderRow is one forwarder of an account.
@@ -311,6 +318,12 @@ type MailAccount struct {
 	PlannedAt *time.Time `json:"plannedAt"`
 	Phase     string     `json:"phase"`
 	PhaseNote string     `json:"phaseNote"`
+	// ActionMailAt is when a customer on their own DNS got the records to
+	// set (the days waiting count from it), Reminders how many reminders
+	// followed, Alert what an operator should look at.
+	ActionMailAt *time.Time `json:"actionMailAt"`
+	Reminders    int        `json:"reminders"`
+	Alert        string     `json:"alert"`
 	// Created and Failed count the mailbox rows.
 	Created   int        `json:"created"`
 	Failed    int        `json:"failed"`
@@ -325,6 +338,7 @@ func (s *Store) MailAccounts(server string) ([]MailAccount, error) {
 			GROUP_CONCAT(m.domain ORDER BY m.domain SEPARATOR ' '), COALESCE(SUM(m.mailboxes), 0), COALESCE(SUM(m.used_bytes), 0),
 			COALESCE(mj.status, 'MAIL_PENDING'), COALESCE(mj.error_message, ''), COALESCE(mj.copy_status, ''), COALESCE(mj.copy_error, ''),
 			mj.planned_at, COALESCE(mj.phase, ''), COALESCE(mj.phase_note, ''), mj.updated_at,
+			mj.action_mail_at, COALESCE(mj.reminders, 0), COALESCE(mj.alert, ''),
 			(SELECT COUNT(*) FROM migration_mailboxes b WHERE b.job_id = j.id AND b.status = 'created'),
 			(SELECT COUNT(*) FROM migration_mailboxes b WHERE b.job_id = j.id AND b.status = 'failed')
 		FROM migration_jobs j
@@ -332,7 +346,8 @@ func (s *Store) MailAccounts(server string) ([]MailAccount, error) {
 		LEFT JOIN migration_mail_jobs mj ON mj.job_id = j.id
 		WHERE `+jobListed+` AND j.source_server = ?
 		GROUP BY j.id, j.domain, j.cpanel_user, j.status, j.cp4_project_id, j.cp4_organisation_id, j.removed_at, j.removed_reason,
-			mj.status, mj.error_message, mj.copy_status, mj.copy_error, mj.planned_at, mj.phase, mj.phase_note, mj.updated_at
+			mj.status, mj.error_message, mj.copy_status, mj.copy_error, mj.planned_at, mj.phase, mj.phase_note, mj.updated_at,
+			mj.action_mail_at, mj.reminders, mj.alert
 		ORDER BY j.domain`, server)
 	if err != nil {
 		return nil, err
@@ -342,11 +357,13 @@ func (s *Store) MailAccounts(server string) ([]MailAccount, error) {
 	for rows.Next() {
 		var a MailAccount
 		var domains string
-		var updated, planned sql.NullTime
+		var updated, planned, action sql.NullTime
 		if err := rows.Scan(&a.JobID, &a.Domain, &a.CPanelUser, &a.JobStatus, &a.HasProject, &a.HasOrg, &a.RemovedReason, &domains, &a.Mailboxes, &a.UsedBytes,
-			&a.MailStatus, &a.MailError, &a.CopyStatus, &a.CopyError, &planned, &a.Phase, &a.PhaseNote, &updated, &a.Created, &a.Failed); err != nil {
+			&a.MailStatus, &a.MailError, &a.CopyStatus, &a.CopyError, &planned, &a.Phase, &a.PhaseNote, &updated,
+			&action, &a.Reminders, &a.Alert, &a.Created, &a.Failed); err != nil {
 			return nil, err
 		}
+		a.ActionMailAt = timePtr(action)
 		a.MailDomains = strings.Fields(domains)
 		a.PlannedAt = timePtr(planned)
 		if updated.Valid {
@@ -551,6 +568,22 @@ func (s *Store) UpdateMailboxCopy(m MailboxRow) error {
 	return err
 }
 
+// SetMailboxGone marks a mailbox that no longer exists on cPanel (its
+// Maildir is gone): it is not copied again.
+func (s *Store) SetMailboxGone(jobID int, address, note string) error {
+	_, err := s.db.Exec(`UPDATE migration_mailboxes SET on_cpanel = 0, copy_note = ? WHERE job_id = ? AND address = ?`, nullStr(note), jobID, address)
+	return err
+}
+
+// SetHandover records the handover message of a mailbox: at is when it
+// was done (nil while it still has to be tried again), note what it held
+// or why it failed.
+func (s *Store) SetHandover(jobID int, address string, at *time.Time, note string) error {
+	_, err := s.db.Exec(`UPDATE migration_mailboxes SET handover_at = ?, handover_note = ? WHERE job_id = ? AND address = ?`,
+		at, clip(note, 500), jobID, address)
+	return err
+}
+
 // FinishMail records how an account's mail migration ended.
 func (s *Store) FinishMail(jobID int, status, errMsg string, report *MailReport) error {
 	var rep any
@@ -571,7 +604,8 @@ func (s *Store) FinishMail(jobID int, status, errMsg string, report *MailReport)
 
 const mailboxColumns = `job_id, address, domain, quota_bytes, unlimited, used_bytes, suspended, hash_kind, autoresponder, on_cpanel,
 	cp4_mailgroup_id, cp4_mailbox_id, cp4_username, cp4_quota_mb, cp4_status, status, COALESCE(note, ''),
-	mail_server, copy_status, COALESCE(copy_note, ''), src_messages, dst_messages, src_bytes, dst_bytes, copied_at`
+	mail_server, copy_status, COALESCE(copy_note, ''), src_messages, dst_messages, src_bytes, dst_bytes, copied_at,
+	handover_at, handover_note`
 
 // Mailboxes lists an account's mailbox rows.
 func (s *Store) Mailboxes(jobID int) ([]MailboxRow, error) {
@@ -583,15 +617,20 @@ func (s *Store) Mailboxes(jobID int) ([]MailboxRow, error) {
 	out := []MailboxRow{}
 	for rows.Next() {
 		var m MailboxRow
-		var copied sql.NullTime
+		var copied, handover sql.NullTime
 		if err := rows.Scan(&m.JobID, &m.Address, &m.Domain, &m.QuotaBytes, &m.Unlimited, &m.UsedBytes, &m.Suspended, &m.HashKind, &m.Autoresponder, &m.OnCPanel,
 			&m.CP4MailgroupID, &m.CP4MailboxID, &m.CP4Username, &m.CP4QuotaMB, &m.CP4Status, &m.Status, &m.Note,
-			&m.MailServer, &m.CopyStatus, &m.CopyNote, &m.SrcMessages, &m.DstMessages, &m.SrcBytes, &m.DstBytes, &copied); err != nil {
+			&m.MailServer, &m.CopyStatus, &m.CopyNote, &m.SrcMessages, &m.DstMessages, &m.SrcBytes, &m.DstBytes, &copied,
+			&handover, &m.HandoverNote); err != nil {
 			return nil, err
 		}
 		if copied.Valid {
 			t := copied.Time
 			m.CopiedAt = &t
+		}
+		if handover.Valid {
+			t := handover.Time
+			m.HandoverAt = &t
 		}
 		out = append(out, m)
 	}
@@ -763,8 +802,12 @@ func (s *Store) HashFileEntries(server string) ([]HashFileEntry, error) {
 // HashFile is how a server's hash file was last written. It holds counts
 // only, never a hash.
 type HashFile struct {
-	At    time.Time `json:"at"`
-	Count int       `json:"count"` // lines in the file
+	// At is when the file's content last changed; CheckedAt when it was
+	// last compared with cPanel (the file is only rewritten when it differs,
+	// so a confirmation that it is loaded stays valid).
+	At        time.Time `json:"at"`
+	CheckedAt time.Time `json:"checkedAt"`
+	Count     int       `json:"count"` // lines in the file
 	// Left out: mailboxes in CP4 without a usable hash on cPanel (locked,
 	// empty, or no shadow file).
 	LeftOut int    `json:"leftOut"`
@@ -779,6 +822,7 @@ func (s *Store) SetHashFile(server string, h HashFile) error {
 		h.Error = string(r[:80]) + "…"
 	}
 	h.At = h.At.UTC().Truncate(time.Second)
+	h.CheckedAt = h.CheckedAt.UTC().Truncate(time.Second)
 	b, err := json.Marshal(h)
 	if err != nil {
 		return err
