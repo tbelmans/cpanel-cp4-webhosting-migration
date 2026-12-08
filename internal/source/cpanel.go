@@ -137,7 +137,11 @@ func parseSingleDomainData(out string) string {
 	return resp.Result.Data.DocumentRoot
 }
 
-var validDB = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+// validDB: the names cPanel gives databases, plus "-", which MySQL and
+// cPanel allow ("homefiel_DB-new"). The name only reaches mysqldump, as
+// one quoted argument (remote.Quote); it may not start with "-", where
+// mysqldump would read it as an option.
+var validDB = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`)
 
 func parseDatabases(out string) ([]string, error) {
 	var resp struct {

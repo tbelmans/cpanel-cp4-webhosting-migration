@@ -44,7 +44,11 @@ export function CurrentlyMigrating({ onOpen }: { onOpen: (id: number) => void })
       {running.length === 0 ? (
         <p className="muted now-empty">
           No site is being migrated right now.
-          {queuedTotal > 0 ? " The queue starts on the worker's next round." : " Select accounts and use “Run batch” to start."}
+          {queuedTotal === 0
+            ? " Select accounts and use “Run batch” to start."
+            : nextNewSite
+              ? ` The next queued site starts at ${new Date(nextNewSite).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+              : " The queue starts on the worker's next round."}
         </p>
       ) : (
         <ul className="now-list">
@@ -53,7 +57,7 @@ export function CurrentlyMigrating({ onOpen }: { onOpen: (id: number) => void })
           ))}
         </ul>
       )}
-      {nextNewSite && queuedTotal > 0 && (
+      {nextNewSite && queuedTotal > 0 && running.length > 0 && (
         <p className="small muted now-next" title="CP4 gives every new website a preview address under xeniuscloud.be with its own Let's Encrypt certificate. Let's Encrypt allows 50 a week for that domain, refilled at one per 202 minutes, so new websites start one at a time. Jobs whose CP4 project already exists are not held back.">
           Next new website from {new Date(nextNewSite).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} (Let's Encrypt limit for xeniuscloud.be)
         </p>
