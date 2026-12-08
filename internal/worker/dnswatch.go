@@ -25,6 +25,7 @@ func (w *Worker) WatchDNS(ctx context.Context) {
 	defer tick.Stop()
 	for {
 		w.checkManualDNS(ctx)
+		w.retryHTTPS(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -131,5 +132,96 @@ func (w *Worker) checkCustomerDNS(ctx context.Context, job *store.Job) {
 	if done {
 		lg.Info("DNS changed by the customer; migration complete")
 		w.NotifyMigrated(job.ID)
+	}
+}
+
+const (
+	// httpsRetryEvery is how often a name without a certificate is tried
+	// again, httpsRetryFor how long (Let's Encrypt allows a few failures
+	// per name per hour).
+	httpsRetryEvery = 30 * time.Minute
+	httpsRetryFor   = 7 * 24 * time.Hour
+)
+
+// httpsDue says whether a job's names without a certificate are tried
+// again now.
+func httpsDue(r store.Report, now time.Time) bool {
+	if len(r.NoHTTPS) == 0 {
+		return false
+	}
+	if r.HTTPSSince != nil && now.Sub(*r.HTTPSSince) > httpsRetryFor {
+		return false
+	}
+	return r.HTTPSTriedAt == nil || now.Sub(*r.HTTPSTriedAt) >= httpsRetryEvery
+}
+
+// adoptLegacyNoHTTPS turns the follow-ups of accounts migrated before
+// NoHTTPS existed ("No certificate for a.be, www.a.be (why): …") into
+// names to try again. The old follow-up goes; a try adds the new one.
+func adoptLegacyNoHTTPS(r *store.Report, now time.Time) {
+	if len(r.NoHTTPS) > 0 {
+		return
+	}
+	var keep []string
+	for _, f := range r.FollowUps {
+		rest, ok := strings.CutPrefix(f, "No certificate for ")
+		names, _, found := strings.Cut(rest, " (")
+		if !ok || !found || strings.HasPrefix(rest, names+" yet") {
+			keep = append(keep, f)
+			continue
+		}
+		for _, h := range strings.Split(names, ", ") {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" && !strings.ContainsAny(h, " /") {
+				r.SetNoHTTPS(h, true, now)
+			}
+		}
+	}
+	if len(r.NoHTTPS) > 0 {
+		r.FollowUps = keep
+	}
+}
+
+// retryHTTPS is the other half of a WatchDNS round: the migrated accounts
+// whose certificate could not be issued get another try, and once every
+// name has HTTPS the "migration finished" mail that waited goes out.
+func (w *Worker) retryHTTPS(ctx context.Context) {
+	if w.DryRun() {
+		return
+	}
+	now := time.Now()
+	for offset := 0; ; offset += 200 {
+		jobs, _, err := w.st.List(store.Filter{Statuses: []string{store.DNSUpdated, store.DNSManualRequired}, Limit: 200, Offset: offset})
+		if err != nil {
+			log.Printf("https retry: %v", err)
+			return
+		}
+		for _, job := range jobs {
+			if ctx.Err() != nil {
+				return
+			}
+			adoptLegacyNoHTTPS(&job.Target.Report, now)
+			if !httpsDue(job.Target.Report, now) {
+				continue
+			}
+			lg := &jobLog{st: w.st, job: job, step: store.StepDNS}
+			before := slices.Clone(job.Target.Report.NoHTTPS)
+			lg.Info("certificate tried again for %s", strings.Join(before, ", "))
+			w.enableHTTPS(ctx, job, func(string) []string { return w.cfg.Migration.Resolvers }, 0, lg)
+			if err := w.st.SaveTarget(job.ID, job.Target); err != nil {
+				lg.Error("save: %v", err)
+				continue
+			}
+			if left := job.Target.Report.NoHTTPS; len(left) == 0 {
+				lg.Info("HTTPS is on for every name now")
+				if job.Status == store.DNSUpdated {
+					w.NotifyMigrated(job.ID)
+				}
+			} else if job.Target.Report.HTTPSSince != nil && now.Sub(*job.Target.Report.HTTPSSince) > httpsRetryFor-httpsRetryEvery {
+				lg.Warn("still no certificate for %s after %s: no more tries; request one in CP4 and send the \"migration finished\" mail by hand", strings.Join(left, ", "), httpsRetryFor)
+			}
+		}
+		if len(jobs) < 200 {
+			return
+		}
 	}
 }

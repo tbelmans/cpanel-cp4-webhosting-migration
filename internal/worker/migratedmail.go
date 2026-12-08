@@ -3,6 +3,7 @@ package worker
 import (
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/xenius/cpanel-migration/internal/mail"
 	"github.com/xenius/cpanel-migration/internal/store"
@@ -84,6 +85,12 @@ func (w *Worker) NotifyMigrated(id int) {
 	}
 	job, err := w.st.Get(id)
 	if err != nil || job.Status != store.DNSUpdated || job.MigratedEmailSentAt != nil {
+		return
+	}
+	if missing := job.Target.Report.NoHTTPS; len(missing) > 0 {
+		// Not "your site has moved" while visitors get a certificate
+		// warning: retryHTTPS sends it once every name has HTTPS.
+		_ = w.st.AddEvent(job.ID, "info", store.StepDNS, fmt.Sprintf("migration finished mail waits until %s has HTTPS", strings.Join(missing, ", ")))
 		return
 	}
 	if _, err := w.SendMigratedMail(job, "", "", store.StepDNS); err != nil {

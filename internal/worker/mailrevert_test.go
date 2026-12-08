@@ -118,3 +118,57 @@ func TestNoZoneError(t *testing.T) {
 		t.Error("an API error counted as a missing zone")
 	}
 }
+
+// A name without a certificate is tried again every half hour for a week,
+// and its follow-up goes once it has one.
+func TestHTTPSRetry(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	var r store.Report
+	if httpsDue(r, now) {
+		t.Error("nothing missing, yet due")
+	}
+	r.SetNoHTTPS("mail.x.be", true, now)
+	r.SetNoHTTPS("x.be", true, now)
+	r.AddFollowUp("No certificate for x.be yet (request failed): …")
+	r.AddFollowUp("Something else")
+	tried := now
+	r.HTTPSTriedAt = &tried
+	if httpsDue(r, now.Add(10*time.Minute)) || !httpsDue(r, now.Add(httpsRetryEvery)) {
+		t.Error("retry cadence wrong")
+	}
+	if httpsDue(r, now.Add(httpsRetryFor+time.Hour)) {
+		t.Error("still retried after a week")
+	}
+	r.SetNoHTTPS("x.be", false, now)
+	if len(r.NoHTTPS) != 1 || r.NoHTTPS[0] != "mail.x.be" || len(r.FollowUps) != 1 || r.HTTPSSince == nil {
+		t.Errorf("after x.be got one: %+v", r)
+	}
+	r.SetNoHTTPS("mail.x.be", false, now)
+	if len(r.NoHTTPS) != 0 || r.HTTPSSince != nil || httpsDue(r, now.Add(time.Hour)) {
+		t.Errorf("all done: %+v", r)
+	}
+}
+
+func TestAdoptLegacyNoHTTPS(t *testing.T) {
+	now := time.Now()
+	r := store.Report{FollowUps: []string{
+		"No certificate for elspazmany.be, www.elspazmany.be (certificate 54490 was not issued within 5 minutes): visitors get a certificate warning. Request one in CP4 (SSL/TLS) and assign it to the URL.",
+		"Cron job left out",
+	}}
+	adoptLegacyNoHTTPS(&r, now)
+	if len(r.NoHTTPS) != 2 || r.NoHTTPS[1] != "www.elspazmany.be" || len(r.FollowUps) != 1 || !httpsDue(r, now) {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestLicenseeFrom(t *testing.T) {
+	l := licenseeFrom(store.ClientContact{FirstName: "Jan", LastName: "Peeters", Email: "jan@x.be", Phone: "+32.471234567",
+		Address: "Kerkstraat 12b", Zip: "2000", Town: "Antwerpen", Country: "be", VAT: "BE 0123 456 789"})
+	if l.Street != "Kerkstraat" || l.HouseNumber != "12b" || l.OrganisationName != "Jan Peeters" || l.Country != "BE" || l.TaxNumber != "BE0123456789" {
+		t.Errorf("%+v", l)
+	}
+	l = licenseeFrom(store.ClientContact{FirstName: "Jan", Company: "Peeters BV", Address: "Grote Markt"})
+	if l.Street != "Grote Markt" || l.HouseNumber != "" || l.OrganisationName != "Peeters BV" || l.LastName != "Jan" {
+		t.Errorf("%+v", l)
+	}
+}

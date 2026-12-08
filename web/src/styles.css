@@ -453,3 +453,27 @@ table.mini th, table.mini td { padding: 5px 9px; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* Currently migrating (Servers tab) */
+.now { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; margin-bottom: 20px; }
+.now-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.now-head h2 { margin: 0; font-size: 18px; }
+.now-empty { margin: 8px 0 0; }
+.now-list { list-style: none; margin: 12px 0 0; padding: 0; }
+.now-row { display: grid; grid-template-columns: minmax(180px, 1.3fr) minmax(300px, 2fr) 170px; grid-template-areas: "site steps state" "log log log"; gap: 6px 18px; align-items: center; padding: 12px 0; border-top: 1px solid var(--border); }
+.now-row:first-child { border-top: none; padding-top: 4px; }
+.now-site { grid-area: site; min-width: 0; }
+.now-site button.link { padding: 0; font-size: 15px; overflow-wrap: anywhere; text-align: left; }
+.now-steps { grid-area: steps; display: flex; list-style: none; margin: 0; padding: 0; gap: 4px; }
+.now-step { flex: 1; text-align: center; font-size: 12px; padding: 5px 6px; border-radius: 999px; background: var(--neutral-bg); color: var(--muted); white-space: nowrap; }
+.now-step-done { background: var(--accent-soft); color: var(--accent-strong); }
+.now-step-on { background: var(--brand-green); color: var(--hero-text); font-weight: 700; box-shadow: 0 0 0 2px var(--brand-turquoise); }
+.now-state { grid-area: state; text-align: right; white-space: nowrap; }
+.now-log { grid-area: log; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono, ui-monospace, Menlo, monospace); }
+.now-next { margin: 10px 0 0; padding-top: 10px; border-top: 1px solid var(--border); }
+.now-next button.link { padding: 0; }
+@media (max-width: 760px) {
+  .now-row { grid-template-columns: 1fr; grid-template-areas: "site" "steps" "state" "log"; }
+  .now-state { text-align: left; }
+  .now-step { font-size: 11px; padding: 4px; }
+}

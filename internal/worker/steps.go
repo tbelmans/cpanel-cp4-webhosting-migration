@@ -219,6 +219,9 @@ func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) erro
 		if err := w.ensureOrgRole(ctx, org, true, lg); err != nil {
 			return err
 		}
+		if next, ok := w.takeNewSite(); !ok {
+			return &waitNewSite{next: next}
+		}
 		lg.Info("building project %q from package %d for organisation %d", job.Domain, pkg, org)
 		rtID, err := w.cp4.CreateRootTask(ctx, pkg, org, job.Domain)
 		if err != nil {
@@ -1018,9 +1021,9 @@ func (w *Worker) noCP4Zone(ctx context.Context, job *store.Job) (string, error) 
 	if _, away := w.elsewhere(ctx, job, job.Domain); away {
 		return "", nil
 	}
-	_, _, err := w.findZone(ctx, job.Domain)
+	zone, _, err := w.findZone(ctx, job.Domain)
 	switch {
-	case errors.Is(err, errNoZone):
+	case errors.Is(err, errNoZone), err == nil && !zone.HandledDNS:
 		return fmt.Sprintf("%s is on Xenius nameservers (%s) but its zone is not in CP4, so DNS cannot be updated from here: point %s at %s where the zone lives, then mark DNS updated (the DNS watch also notices the change)",
 			job.Domain, strings.Join(job.Nameservers, ", "), strings.Join(w.hostnames(job, []string{job.Domain}), " and "), job.TargetServerIP), nil
 	case err != nil:
@@ -1171,10 +1174,17 @@ func (w *Worker) enableHTTPS(ctx context.Context, job *store.Job, serversFor fun
 			}
 		}
 	}
+	now := time.Now()
+	defer func() { t.Report.HTTPSTriedAt = &now }()
+	// A name without a certificate is tried again by the DNS watch
+	// (retryHTTPS); the "migration finished" mail waits for it.
 	problem := func(hosts []string, format string, a ...any) {
 		msg := fmt.Sprintf(format, a...)
-		lg.Warn("HTTPS for %s: %s", strings.Join(hosts, ", "), msg)
-		t.Report.AddFollowUp(fmt.Sprintf("No certificate for %s (%s): visitors get a certificate warning. Request one in CP4 (SSL/TLS) and assign it to the URL.", strings.Join(hosts, ", "), msg))
+		lg.Warn("HTTPS for %s: %s (tried again every %s)", strings.Join(hosts, ", "), msg, httpsRetryEvery)
+		for _, h := range hosts {
+			t.Report.SetNoHTTPS(h, true, now)
+			t.Report.AddFollowUp(fmt.Sprintf("No certificate for %s yet (%s): cpmigrate tries again every %s for %s, and the customer's \"migration finished\" mail waits for it. Visitors get a certificate warning until then.", h, msg, httpsRetryEvery, httpsRetryFor))
+		}
 	}
 	for _, comp := range components {
 		urls, err := w.cp4.ComponentURLs(ctx, t.AppID, comp)
@@ -1186,7 +1196,11 @@ func (w *Worker) enableHTTPS(ctx context.Context, job *store.Job, serversFor fun
 		var hosts []string
 		for _, u := range urls {
 			h := strings.ToLower(u.Content)
-			if u.HTTPS || !switched[h] {
+			if u.HTTPS {
+				t.Report.SetNoHTTPS(h, false, now) // on already (an operator in CP4)
+				continue
+			}
+			if !switched[h] {
 				continue
 			}
 			if !ready(h) {
@@ -1243,6 +1257,7 @@ func (w *Worker) enableHTTPS(ctx context.Context, job *store.Job, serversFor fun
 				continue
 			}
 			lg.Info("HTTPS on for %s (certificate %d)", u.Content, certID)
+			t.Report.SetNoHTTPS(strings.ToLower(u.Content), false, now)
 		}
 	}
 }

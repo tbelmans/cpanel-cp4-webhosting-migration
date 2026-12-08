@@ -212,6 +212,9 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	st.Paused = s.wk.Paused()
 	st.Running = s.wk.Running()
+	if t := s.wk.NextNewSite(); !t.IsZero() {
+		st.NextNewSiteAt = &t
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 

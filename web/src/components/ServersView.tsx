@@ -9,6 +9,7 @@ import { JobStatus } from "./StatusBadge";
 import { useToast } from "./Toasts";
 import { BUSY, useJobActions } from "./actions";
 import { SiteLinks } from "./SiteLinks";
+import { CurrentlyMigrating } from "./CurrentlyMigrating";
 import { useHideFinished, withoutFinished } from "./hideFinished";
 
 /** Domains the account serves besides its main one (known after an audit). */
@@ -190,6 +191,7 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
 
   return (
     <div>
+      <CurrentlyMigrating onOpen={onOpen} />
       <div className="servers">
         {list.map((s) => {
           const on = current && key(current.server) === key(s.server);

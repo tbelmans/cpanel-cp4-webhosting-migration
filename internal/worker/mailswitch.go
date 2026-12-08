@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -292,6 +293,16 @@ func (w *Worker) mailSwitches(ctx context.Context, job *store.Job) ([]store.Mail
 				return nil, fmt.Errorf("nameservers of %s: %v", d, err)
 			}
 			sw.XeniusDNS, sw.Nameservers = r.IsXenius, r.Nameservers
+			if sw.XeniusDNS {
+				// Only a zone CP4 serves can be switched from here: one
+				// added for its mail only, or a legacy zone, is the
+				// customer's (or an operator's) to change.
+				if zone, _, err := w.findZone(ctx, d); errors.Is(err, errNoZone) || (err == nil && !zone.HandledDNS) {
+					sw.XeniusDNS = false
+				} else if err != nil {
+					return nil, fmt.Errorf("CP4 zone of %s: %v", d, err)
+				}
+			}
 			if err := w.st.SaveMailSwitch(sw); err != nil {
 				return nil, err
 			}

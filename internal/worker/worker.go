@@ -53,6 +53,8 @@ type Worker struct {
 
 	packageMu sync.Mutex
 	packageID int
+
+	newSiteMu sync.Mutex // the pace of new CP4 projects (newsite.go)
 }
 
 func New(cfg *config.Config, st *store.Store, c *cp4.Client) *Worker {
@@ -159,7 +161,7 @@ func (w *Worker) Run(ctx context.Context) {
 				exclude[id] = true
 			}
 			w.mu.Unlock()
-			job, err := w.st.Claim(exclude)
+			job, err := w.st.Claim(exclude, !w.NextNewSite().IsZero())
 			if err != nil {
 				log.Printf("worker: claim: %v", err)
 				break
@@ -295,6 +297,17 @@ func (w *Worker) Process(ctx context.Context, job *store.Job) {
 				return
 			}
 			continue
+		}
+		var wait *waitNewSite
+		if errors.As(err, &wait) {
+			lg.Info("no new CP4 website before %s: one every %s keeps xeniuscloud.be under Let's Encrypt's limit; back in the queue",
+				wait.next.Local().Format("15:04"), w.newSiteEvery())
+			job.Status = store.Queued
+			job.Attempts-- // waiting is not an attempt
+			if serr := w.st.Save(job); serr != nil {
+				lg.Error("save: %v", serr)
+			}
+			return
 		}
 		if errors.Is(err, errStop) {
 			lg.Info("waiting in %s", job.Status)

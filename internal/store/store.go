@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -176,6 +177,13 @@ type Report struct {
 	HomeSizeMB  int          `json:"homeSizeMb"`
 	FollowUps   []string     `json:"followUps"`   // not migrated: needs a person
 	DNSSwitched []string     `json:"dnsSwitched"` // domains pointed at CP4 by the DNS step
+	// NoHTTPS are host names that point at CP4 but have no certificate yet
+	// (the request or its issue failed); the DNS watch tries again
+	// (HTTPSTriedAt is the last try, HTTPSSince the first failure) and the
+	// "migration finished" mail waits until the list is empty.
+	NoHTTPS      []string   `json:"noHttps,omitempty"`
+	HTTPSTriedAt *time.Time `json:"httpsTriedAt,omitempty"`
+	HTTPSSince   *time.Time `json:"httpsSince,omitempty"`
 	// AI is what the AI repair found and changed after a failed
 	// verification; nil when it never ran for this account.
 	AI *AIRepair `json:"ai,omitempty"`
@@ -241,6 +249,25 @@ func (r *Report) AddFollowUp(f string) {
 }
 
 // MarkSwitched records that a domain's DNS points at CP4.
+// SetNoHTTPS records whether host still lacks a certificate.
+func (r *Report) SetNoHTTPS(host string, missing bool, now time.Time) {
+	i := slices.Index(r.NoHTTPS, host)
+	switch {
+	case missing && i < 0:
+		r.NoHTTPS = append(r.NoHTTPS, host)
+		if r.HTTPSSince == nil {
+			r.HTTPSSince = &now
+		}
+	case !missing && i >= 0:
+		r.NoHTTPS = slices.Delete(r.NoHTTPS, i, i+1)
+		// Its follow-up is done.
+		r.FollowUps = slices.DeleteFunc(r.FollowUps, func(f string) bool { return strings.HasPrefix(f, "No certificate for "+host+" ") })
+	}
+	if len(r.NoHTTPS) == 0 {
+		r.HTTPSSince = nil
+	}
+}
+
 func (r *Report) MarkSwitched(d string) {
 	for _, x := range r.DNSSwitched {
 		if x == d {
@@ -710,6 +737,9 @@ type Stats struct {
 	ClosedFailed       int  `json:"closedFailed"`
 	Paused             bool `json:"paused"`
 	Running            int  `json:"running"`
+	// NextNewSiteAt: when the next new CP4 project may be built (the
+	// Let's Encrypt pace), nil when now.
+	NextNewSiteAt *time.Time `json:"nextNewSiteAt,omitempty"`
 }
 
 func (s *Store) Stats() (Stats, error) {
@@ -1119,8 +1149,12 @@ func (s *Store) QueuePending(limit int, ids []int) (int, error) {
 }
 
 // Claim takes the oldest QUEUED job for the worker, or returns nil.
-func (s *Store) Claim(exclude map[int]bool) (*Job, error) {
-	rows, err := s.db.Query(`SELECT id FROM migration_jobs WHERE status = 'QUEUED' AND removed_at IS NULL ORDER BY updated_at, id LIMIT 50`)
+func (s *Store) Claim(exclude map[int]bool, noNewSite bool) (*Job, error) {
+	// noNewSite leaves the jobs that would build a new CP4 project in the
+	// queue (the Let's Encrypt pace of the worker's newsite.go).
+	rows, err := s.db.Query(`SELECT id FROM migration_jobs WHERE status = 'QUEUED' AND removed_at IS NULL
+		AND NOT (? AND cp4_project_id IS NULL AND next_step IN ('', 'DISCOVER', 'PROVISION', 'DONE'))
+		ORDER BY updated_at, id LIMIT 50`, noNewSite)
 	if err != nil {
 		return nil, err
 	}
@@ -1147,6 +1181,16 @@ func (s *Store) Claim(exclude map[int]bool) (*Job, error) {
 		}
 	}
 	return nil, nil
+}
+
+// LastEventLike is when the newest job log line matching the LIKE pattern
+// was written, zero when there is none.
+func (s *Store) LastEventLike(pattern string) (time.Time, error) {
+	var t sql.NullTime
+	if err := s.db.QueryRow(`SELECT MAX(created_at) FROM migration_job_events WHERE message LIKE ?`, pattern).Scan(&t); err != nil {
+		return time.Time{}, err
+	}
+	return t.Time, nil
 }
 
 // RequeueInterrupted puts jobs a previous run left mid-step back in the
@@ -1373,4 +1417,26 @@ func (s *Store) ReclassifyNS(isXenius func(ns []string) bool) (int, error) {
 		_ = s.AddEvent(c.id, "info", "DNS", msg)
 	}
 	return len(changes), nil
+}
+
+// ClientContact is a hosting client's contact on the legacy platform.
+type ClientContact struct {
+	FirstName, LastName, Company, Email, Phone string
+	Address, Zip, Town, Country, VAT           string
+}
+
+// ClientContactOf reads the contact discovery takes for a client (its main
+// contact, else its first), from the legacy tables in the same database.
+func (s *Store) ClientContactOf(clientID int) (ClientContact, error) {
+	var c ClientContact
+	err := s.db.QueryRow(`SELECT COALESCE(ct.first_name,''), COALESCE(ct.last_name,''), COALESCE(ct.company,''),
+			COALESCE(NULLIF(ct.email,''), c.email, ''), COALESCE(ct.phone,''), COALESCE(ct.address,''), COALESCE(ct.postalcode,''),
+			COALESCE(ct.town,''), COALESCE(ct.country,''), COALESCE(ct.vat,'')
+		FROM tblclients c
+		LEFT JOIN tblcontacts ct ON ct.id = COALESCE(c.contact_id, (SELECT MIN(x.id) FROM tblcontacts x WHERE x.client_id = c.id))
+		WHERE c.id = ?`, clientID).Scan(&c.FirstName, &c.LastName, &c.Company, &c.Email, &c.Phone, &c.Address, &c.Zip, &c.Town, &c.Country, &c.VAT)
+	for _, p := range []*string{&c.FirstName, &c.LastName, &c.Company, &c.Email, &c.Phone, &c.Address, &c.Zip, &c.Town, &c.Country, &c.VAT} {
+		*p = strings.TrimSpace(*p)
+	}
+	return c, err
 }

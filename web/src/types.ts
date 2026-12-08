@@ -75,6 +75,8 @@ export interface Stats {
   closedFailed: number;
   paused: boolean;
   running: number;
+  /** When the next new CP4 project may be built (one per interval keeps xeniuscloud.be under Let's Encrypt's limit); absent when now. */
+  nextNewSiteAt?: string;
 }
 
 export interface Job {
@@ -228,6 +230,10 @@ export interface AccountReport {
   homeSizeMb: number;
   followUps: string[] | null;
   dnsSwitched: string[] | null;
+  /** Names that point at CP4 but have no certificate yet: tried again every 30 minutes for a week; the "migration finished" mail waits for them. */
+  noHttps?: string[];
+  httpsTriedAt?: string;
+  httpsSince?: string;
   /** What the AI repair found and changed; absent when it never ran. */
   ai?: AiRepair;
 }

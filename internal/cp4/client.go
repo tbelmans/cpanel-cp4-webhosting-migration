@@ -816,6 +816,117 @@ func (c *Client) FindDomain(ctx context.Context, fullname string) (*Domain, erro
 	return nil, nil
 }
 
+// DomainTypeID is CP4's domaintype for a domain's extension ("be",
+// "co.uk"), from the domain check (which only reads).
+func (c *Client) DomainTypeID(ctx context.Context, name, extension string, org int) (int, error) {
+	q := url.Values{"name": {name}, "extension": {extension}}
+	if org != 0 {
+		q.Set("organisationId", strconv.Itoa(org))
+	}
+	var resp struct {
+		DomaintypeID int `json:"domaintypeId"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/domains/check?"+q.Encode(), nil, &resp); err != nil {
+		return 0, err
+	}
+	if resp.DomaintypeID == 0 {
+		return 0, fmt.Errorf("CP4 has no domain type for .%s", extension)
+	}
+	return resp.DomaintypeID, nil
+}
+
+// MostUsedLicensee is the organisation's most used domain contact; 0 when
+// it has none or it is not a licensee contact.
+func (c *Client) MostUsedLicensee(ctx context.Context, org int) (int, error) {
+	// An organisation without contacts gets "domaincontact": [] instead
+	// of an object.
+	var resp struct {
+		Contact json.RawMessage `json:"domaincontact"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/organisations/%d/domaincontacts/mostused", org), nil, &resp); err != nil {
+		return 0, err
+	}
+	var contact struct {
+		ID   int    `json:"id"`
+		Type string `json:"type"`
+	}
+	if raw := bytes.TrimSpace(resp.Contact); len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &contact) != nil || contact.Type != "licensee" {
+		return 0, nil
+	}
+	return contact.ID, nil
+}
+
+// Licensee is a domain contact of type licensee to create.
+type Licensee struct {
+	FirstName, LastName, OrganisationName, Email, Phone string
+	Street, HouseNumber, Zip, City, Country, TaxNumber  string
+}
+
+// CreateLicensee adds a licensee domain contact to an organisation and
+// returns its id.
+func (c *Client) CreateLicensee(ctx context.Context, org int, l Licensee) (int, error) {
+	body := map[string]any{"type": "licensee", "firstName": l.FirstName, "lastName": l.LastName, "organisationName": l.OrganisationName,
+		"email": l.Email, "phone": l.Phone, "organisation": org}
+	for k, v := range map[string]string{"street": l.Street, "houseNumber": l.HouseNumber, "zip": l.Zip, "city": l.City, "country": l.Country, "taxNumber": l.TaxNumber} {
+		if v != "" {
+			body[k] = v
+		}
+	}
+	var resp struct {
+		Contact struct {
+			ID int `json:"id"`
+		} `json:"domaincontact"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/domaincontacts", body, &resp); err != nil {
+		return 0, err
+	}
+	if resp.Contact.ID == 0 {
+		return 0, fmt.Errorf("CP4 returned no contact id")
+	}
+	return resp.Contact.ID, nil
+}
+
+// AddDomainWithoutDNS adds a domain to an organisation without registering
+// it (action "none") and without CP4 serving its DNS (handleDns false, the
+// domain's own nameservers kept): only so a mailgroup can carry it. No
+// billing information is sent.
+func (c *Client) AddDomainWithoutDNS(ctx context.Context, name string, typeID, licensee, org int, nameservers []string) (*Domain, error) {
+	body := map[string]any{"name": name, "action": "none", "handleDns": false, "domaintype": typeID,
+		"domaincontactLicensee": licensee, "organisation": org}
+	for i, ns := range nameservers {
+		if i == 4 {
+			break
+		}
+		body[fmt.Sprintf("nameserver%d", i+1)] = ns
+	}
+	var resp struct {
+		Domain Domain `json:"domain"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/domains", body, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Domain, nil
+}
+
+// DomainBilled reports whether a domain has an active billable item with
+// a price (what an added domain must not get).
+func (c *Client) DomainBilled(ctx context.Context, domainID int) (bool, error) {
+	var resp struct {
+		Item *struct {
+			Status     int `json:"status"`
+			TotalPrice int `json:"totalPrice"`
+		} `json:"billableitem"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/domains/%d/billableitem?doNotReturnFreeDetails=1", domainID), nil, &resp); err != nil {
+		var ae *APIError
+		if errors.As(err, &ae) && ae.Status == http.StatusNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	return resp.Item != nil && resp.Item.Status == 10 && resp.Item.TotalPrice > 0, nil
+}
+
 // Record is a DNS record; Name is relative to the zone, "" for the apex.
 type Record struct {
 	ID      int    `json:"id,omitempty"`

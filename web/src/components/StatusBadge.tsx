@@ -10,7 +10,7 @@ const LABELS: Record<Status, string> = {
   REPAIRING: "AI repair running",
   VERIFIED: "Verified",
   VERIFICATION_FAILED: "Verification failed",
-  DNS_UPDATED: "Live (DNS updated)",
+  DNS_UPDATED: "Done, DNS changed",
   DNS_MANUAL_REQUIRED: "DNS manual",
   COMPLETED_NO_DNS: "Done, DNS untouched",
   FAILED: "Failed",
@@ -19,8 +19,20 @@ const LABELS: Record<Status, string> = {
 
 export const statusLabel = (s: Status) => LABELS[s] ?? s;
 
+/** What a status means where the label alone can be misread. */
+const TITLES: Partial<Record<Status, string>> = {
+  DNS_UPDATED:
+    "Migration finished and the records were changed to point at CP4: by cpmigrate in the CP4 zone, or by the customer and seen by the DNS check. Resolvers can still return the old address until the records' TTL runs out.",
+  DNS_MANUAL_REQUIRED: "Migration finished on CP4; the customer (or an operator) still has to change the DNS records.",
+  COMPLETED_NO_DNS: "Migration finished on CP4; DNS was left alone on purpose.",
+};
+
 export function StatusBadge({ status }: { status: Status }) {
-  return <span className={`badge st-${status.toLowerCase()}`}>{statusLabel(status)}</span>;
+  return (
+    <span className={`badge st-${status.toLowerCase()}`} title={TITLES[status]}>
+      {statusLabel(status)}
+    </span>
+  );
 }
 
 /**

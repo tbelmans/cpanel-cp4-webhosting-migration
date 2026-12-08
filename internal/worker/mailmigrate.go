@@ -10,12 +10,14 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/xenius/cpanel-migration/internal/cp4"
+	"github.com/xenius/cpanel-migration/internal/dnscheck"
 	"github.com/xenius/cpanel-migration/internal/remote"
 	"github.com/xenius/cpanel-migration/internal/source"
 	"github.com/xenius/cpanel-migration/internal/store"
@@ -198,7 +200,7 @@ func (w *Worker) provisionMail(ctx context.Context, job *store.Job) (status, err
 		org = mj.MailOrg
 	}
 	run := &mailRun{
-		org: org, project: job.Domain, domains: valid, autoresponders: inv.Autoresponders,
+		org: org, clientID: job.ClientID, project: job.Domain, domains: valid, autoresponders: inv.Autoresponders,
 		boxes: rows, forwarders: frows, report: rep, lg: lg,
 		saveBox: w.st.UpdateMailbox, saveForwarder: w.st.UpdateForwarder, password: randomPassword,
 		saveCP4Records: func(domain string, records []cp4.Record) {
@@ -254,6 +256,7 @@ func (w *Worker) provisionMail(ctx context.Context, job *store.Job) (status, err
 // mailRun is one run of an account's mail migration against CP4.
 type mailRun struct {
 	org            int
+	clientID       int    // the hosting client, whose details make a licensee contact when needed
 	project        string // the account's domain: the website's package names its mailgroup after it
 	domains        []string
 	autoresponders []source.Autoresponder
@@ -290,10 +293,14 @@ func (w *Worker) runMailCP4(ctx context.Context, r *mailRun) error {
 			return fmt.Errorf("find the CP4 zone of %s: %w", d, err)
 		}
 		if err != nil {
-			domainNote[d] = "not in CP4 (no DNS zone): its mailboxes are left out"
-			r.skipped = append(r.skipped, d+" is not in CP4")
-			r.note("Mail domain %s is not in CP4: link it by hand, then run the mail part again", d)
-			continue
+			added, why := w.addMailDomain(ctx, r, d)
+			if added == nil {
+				domainNote[d] = "not in CP4, and it could not be added: " + why
+				r.skipped = append(r.skipped, d+" is not in CP4 ("+why+")")
+				r.note("Mail domain %s is not in CP4 and could not be added (%s): add it by hand, then run the mail part again", d, why)
+				continue
+			}
+			zone, sub = added, ""
 		}
 		if sub != "" {
 			domainNote[d] = "a subdomain: CP4 links whole domains to a mailgroup"
@@ -680,6 +687,95 @@ func describeRecord(r cp4.Record) string {
 		s += fmt.Sprintf(" (priority %d)", r.Priority)
 	}
 	return s
+}
+
+// addMailDomain adds a mail domain that is not in CP4 to the client's
+// organisation, only so its mailgroup can carry it: not registered (action
+// "none"), DNS left with its own nameservers (CP4 does not serve it), the
+// organisation's most used licensee contact, no billing information. It
+// returns the new domain, or why it could not.
+func (w *Worker) addMailDomain(ctx context.Context, r *mailRun, d string) (*cp4.Domain, string) {
+	name, ext, ok := strings.Cut(d, ".")
+	if !ok || name == "" || ext == "" {
+		return nil, "not a domain name"
+	}
+	ns, err := dnscheck.Lookup(ctx, d, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin)
+	if err != nil || len(ns.Nameservers) == 0 {
+		return nil, fmt.Sprintf("its nameservers are not known (%v)", err)
+	}
+	typeID, err := w.cp4.DomainTypeID(ctx, name, ext, r.org)
+	if err != nil {
+		return nil, fmt.Sprintf("no CP4 domain type for it: %v", err)
+	}
+	licensee, err := w.cp4.MostUsedLicensee(ctx, r.org)
+	if err != nil {
+		return nil, fmt.Sprintf("read the organisation's licensee contact: %v", err)
+	}
+	if licensee == 0 {
+		if licensee, err = w.createLicensee(ctx, r); err != nil {
+			return nil, fmt.Sprintf("CP4 organisation %d has no licensee contact, and creating one from the client's details failed: %v", r.org, err)
+		}
+	}
+	dom, err := w.cp4.AddDomainWithoutDNS(ctx, d, typeID, licensee, r.org, ns.Nameservers)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "externalinfo") || strings.Contains(strings.ToLower(err.Error()), "billable") {
+			return nil, "CP4 wants billing information for it, and none is given"
+		}
+		return nil, fmt.Sprintf("CP4 refused to add it: %v", err)
+	}
+	if dom.Fullname == "" {
+		dom.Fullname = d
+	}
+	r.lg.Info("%s added to CP4 organisation %d for its mail only (not registered, DNS stays with %s, licensee contact %d)", d, r.org, strings.Join(ns.Nameservers, ", "), licensee)
+	if billed, err := w.cp4.DomainBilled(ctx, dom.ID); err != nil {
+		r.lg.Warn("%s: billing of the added domain not checked: %v", d, err)
+	} else if billed {
+		r.note("CP4 put an active billable item on the added domain %s: deactivate it, the domain was only added for its mail", d)
+		r.lg.Warn("CP4 bills the added domain %s: deactivate its billable item", d)
+	}
+	return dom, ""
+}
+
+// createLicensee makes a licensee contact for the organisation from the
+// hosting client's contact on the legacy platform (the same one discovery
+// takes), for an organisation that has none.
+func (w *Worker) createLicensee(ctx context.Context, r *mailRun) (int, error) {
+	if r.clientID == 0 {
+		return 0, fmt.Errorf("the hosting client is not known")
+	}
+	c, err := w.st.ClientContactOf(r.clientID)
+	if err != nil {
+		return 0, fmt.Errorf("read client %d's contact: %w", r.clientID, err)
+	}
+	l := licenseeFrom(c)
+	if l.FirstName == "" || l.LastName == "" || l.Email == "" || l.Phone == "" {
+		return 0, fmt.Errorf("client %d's contact lacks a name, email or phone", r.clientID)
+	}
+	id, err := w.cp4.CreateLicensee(ctx, r.org, l)
+	if err != nil {
+		return 0, err
+	}
+	r.lg.Info("licensee contact %d created in CP4 organisation %d from hosting client %d's details", id, r.org, r.clientID)
+	return id, nil
+}
+
+var houseNumber = regexp.MustCompile(`^(.*?)[\s,]+(\d+[\w/-]*)$`)
+
+// licenseeFrom maps a legacy contact on a CP4 licensee: "Street 12b" split
+// in street and number, the company (or the person) as organisation name.
+func licenseeFrom(c store.ClientContact) cp4.Licensee {
+	l := cp4.Licensee{FirstName: c.FirstName, LastName: c.LastName, OrganisationName: c.Company, Email: c.Email, Phone: c.Phone,
+		Street: c.Address, Zip: c.Zip, City: c.Town, Country: strings.ToUpper(c.Country), TaxNumber: strings.ReplaceAll(c.VAT, " ", "")}
+	if m := houseNumber.FindStringSubmatch(c.Address); m != nil {
+		l.Street, l.HouseNumber = m[1], m[2]
+	}
+	if l.OrganisationName == "" {
+		l.OrganisationName = strings.TrimSpace(c.FirstName + " " + c.LastName)
+	}
+	if l.LastName == "" {
+		l.LastName = l.FirstName
+	}
+	return l
 }
 
 // linkMailDomain links a zone to a mailgroup and makes sure that did not

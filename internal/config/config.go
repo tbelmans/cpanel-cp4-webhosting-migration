@@ -171,9 +171,15 @@ type Migration struct {
 	// no link).
 	CustomerPanelURL string `json:"customer_panel_url"`
 
-	Concurrency int    `json:"concurrency"` // jobs worked on at once (default 2)
-	Listen      string `json:"listen"`      // dashboard address (default 127.0.0.1:8080)
-	BasicAuth   struct {
+	Concurrency int `json:"concurrency"` // jobs worked on at once (default 2)
+	// NewSiteEveryMinutes: at most one new CP4 project per this many
+	// minutes. CP4 gives every new website a preview address under
+	// xeniuscloud.be with its own Let's Encrypt certificate, and Let's
+	// Encrypt issues 50 per registered domain per 7 days, refilled at one
+	// per 202 minutes. Default 202; -1 turns the limit off.
+	NewSiteEveryMinutes int    `json:"new_site_every_minutes"`
+	Listen              string `json:"listen"` // dashboard address (default 127.0.0.1:8080)
+	BasicAuth           struct {
 		User     string `json:"user"`
 		Password string `json:"password"`
 	} `json:"basic_auth"`
@@ -351,6 +357,9 @@ func Load(path string) (*Config, error) {
 	}
 	if m.Concurrency <= 0 {
 		m.Concurrency = 2
+	}
+	if m.NewSiteEveryMinutes == 0 {
+		m.NewSiteEveryMinutes = 202
 	}
 	if m.Listen == "" {
 		m.Listen = "127.0.0.1:8080"
