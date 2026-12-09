@@ -2,12 +2,14 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/xenius/cpanel-migration/internal/cp4"
 	"github.com/xenius/cpanel-migration/internal/store"
 )
 
@@ -126,4 +128,64 @@ func (w *Worker) allElsewhere(ctx context.Context, job *store.Job, lg *jobLog) (
 		}
 	}
 	return where, true
+}
+
+// foreignAddresses returns the addresses name's A records hold (its AAAA
+// records when it has no A record) that are not in ours: the cPanel
+// server's address and the CP4 server's. The DNS switch only replaces
+// records of ours; nil means name may be moved. ours entries that are not
+// an address (an unknown cPanel address) count for nothing, so a name is
+// then only movable when it points at CP4 already or has no address.
+// An AAAA beside an A record of ours is not judged: the cPanel servers'
+// IPv6 address is not known, and the switch replaces it as before.
+func foreignAddresses(records []cp4.Record, name string, ours []string) []string {
+	var own []netip.Addr
+	for _, s := range ours {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
+			own = append(own, a.Unmap())
+		}
+	}
+	collect := func(typ string) (have bool, away []string) {
+		for _, r := range records {
+			if r.Type != typ || !sameName(r.Name, name) {
+				continue
+			}
+			have = true
+			a, err := netip.ParseAddr(strings.TrimSpace(r.Content))
+			if err != nil || !slices.Contains(own, a.Unmap()) {
+				away = append(away, strings.TrimSpace(r.Content))
+			}
+		}
+		return have, away
+	}
+	if have, away := collect("A"); have {
+		return away
+	}
+	_, away := collect("AAAA")
+	return away
+}
+
+// sameName compares two record names relative to their zone, "" and "@"
+// both being the apex.
+func sameName(a, b string) bool {
+	norm := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "@" {
+			return ""
+		}
+		return s
+	}
+	return norm(a) == norm(b)
+}
+
+// pointsElsewhereError: cutoverDomain left a domain alone because one of
+// its names points at an address that is neither the cPanel server's nor
+// CP4's.
+type pointsElsewhereError struct {
+	domain, name string
+	addrs        []string
+}
+
+func (e *pointsElsewhereError) Error() string {
+	return fmt.Sprintf("%s points at %s, not at the cPanel server or CP4: the website of %s runs elsewhere, so its DNS is left alone", e.name, strings.Join(e.addrs, ", "), e.domain)
 }

@@ -978,10 +978,20 @@ func (w *Worker) dns(ctx context.Context, job *store.Job, lg *jobLog) error {
 		lg.Info("automatic DNS cutover is off; waiting for an operator")
 		return errStop
 	}
-	if err := w.cutover(ctx, job, lg); err != nil {
+	mainAway, err := w.cutover(ctx, job, lg)
+	if err != nil {
 		return err
 	}
 	now := time.Now()
+	if mainAway && len(job.Target.Report.DNSSwitched) == 0 {
+		// Every domain the step could change points elsewhere: nothing
+		// moved, so there is no "DNS changed" to tell anyone about.
+		job.Status = store.CompletedNoDNS
+		job.CompletedAt = &now
+		job.FailedStep, job.ErrorCode, job.ErrorMessage = "", "", ""
+		lg.Info("no domain of this account pointed at the cPanel server: DNS left alone; migration complete")
+		return nil
+	}
 	job.Status = store.DNSUpdated
 	job.CompletedAt = &now
 	return nil
@@ -1035,19 +1045,29 @@ func (w *Worker) noCP4Zone(ctx context.Context, job *store.Job) (string, error) 
 // cutover points the account's domains at the target server in CP4: the
 // main domain (an error stops the job), then the other domains whose zone
 // is in CP4 on Xenius nameservers (a problem there is a follow-up).
-func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error {
+func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) (mainAway bool, err error) {
 	t := &job.Target
 	if where, away := w.elsewhere(ctx, job, job.Domain); away {
 		// Only reached when another domain of the account is still on the
 		// cPanel server; this one is not ours to switch.
 		lg.Info("%s points at %s, not at the cPanel server: its DNS is left alone", job.Domain, strings.Join(where, ", "))
 		t.Report.AddFollowUp(fmt.Sprintf("DNS of %s left alone: it points at %s, not at the cPanel server", job.Domain, strings.Join(where, ", ")))
+		mainAway = true
 	} else if err := w.cutoverDomain(ctx, job, job.Domain, true, lg); err != nil {
-		return err
+		var away *pointsElsewhereError
+		if !errors.As(err, &away) {
+			return false, err
+		}
+		lg.Info("%v", err)
+		t.Report.AddFollowUp(fmt.Sprintf("DNS of %s left alone: %s points at %s, not at the cPanel server", job.Domain, away.name, strings.Join(away.addrs, ", ")))
+		mainAway = true
 	}
 	// The nameservers each switched domain is delegated to: those are asked
 	// whether the new records are out.
-	nsOf := map[string][]string{job.Domain: job.Nameservers}
+	nsOf := map[string][]string{}
+	if !mainAway {
+		nsOf[job.Domain] = job.Nameservers
+	}
 	for _, s := range t.Report.Sites {
 		if s.ComponentID == 0 {
 			continue
@@ -1074,6 +1094,13 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 			}
 			nsOf[d] = ns.Nameservers
 			if err := w.cutoverDomain(ctx, job, d, w.wantsWWW(job, d), lg); err != nil {
+				var away *pointsElsewhereError
+				if errors.As(err, &away) {
+					lg.Info("%v", err)
+					t.Report.AddFollowUp(fmt.Sprintf("DNS of %s left alone: %s points at %s, not at the cPanel server", d, away.name, strings.Join(away.addrs, ", ")))
+					delete(nsOf, d)
+					continue
+				}
 				lg.Warn("%s: %v", d, err)
 				t.Report.AddFollowUp(fmt.Sprintf("DNS of %s not switched: %v", d, err))
 			}
@@ -1082,7 +1109,7 @@ func (w *Worker) cutover(ctx context.Context, job *store.Job, lg *jobLog) error 
 	_ = w.st.Save(job)
 	w.enableHTTPS(ctx, job, func(host string) []string { return w.serversOf(host, nsOf) }, dnsSettleWait, lg)
 	_ = w.st.Save(job)
-	return nil
+	return mainAway, nil
 }
 
 // dnsSettleWait is how long a cutover waits for the Xenius nameservers to
@@ -1384,6 +1411,30 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 	if err != nil {
 		return err
 	}
+	ttl := w.cfg.Migration.DNSTTL
+	www := joinName("www", sub)
+	names := []string{sub}
+	hasName := func(n string) bool {
+		for _, r := range records {
+			if strings.EqualFold(r.Name, n) {
+				return true
+			}
+		}
+		return false
+	}
+	if withWWW || hasName(www) {
+		names = append(names, www)
+	}
+	// Only a name that points at the cPanel server (or at CP4 already, on a
+	// retry) is ours to move. One that points anywhere else is a website on
+	// another platform (Shopify, Wix, …), whatever answers in front of it:
+	// the whole domain, mail included, is left alone.
+	ours := []string{job.Target.SourceIP, v4, v6}
+	for _, n := range names {
+		if away := foreignAddresses(records, n, ours); len(away) > 0 {
+			return &pointsElsewhereError{domain: domain, name: fqdn(n, strings.ToLower(zone.Fullname), false), addrs: away}
+		}
+	}
 	full := strings.ToLower(zone.Fullname)
 	snapPrefix := full + ": "
 	recorded := false
@@ -1404,20 +1455,6 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 			}
 		}
 		_ = w.st.Save(job)
-	}
-	ttl := w.cfg.Migration.DNSTTL
-	www := joinName("www", sub)
-	names := []string{sub}
-	hasName := func(n string) bool {
-		for _, r := range records {
-			if strings.EqualFold(r.Name, n) {
-				return true
-			}
-		}
-		return false
-	}
-	if withWWW || hasName(www) {
-		names = append(names, www)
 	}
 
 	// Mail stays on the cPanel server.
@@ -1818,10 +1855,15 @@ func (w *Worker) UpdateDNSNow(ctx context.Context, job *store.Job) error {
 		_ = w.st.Save(job)
 		return fmt.Errorf("%s is not on Xenius nameservers (%s): the customer has to change DNS", job.Domain, strings.Join(ns.Nameservers, ", "))
 	}
-	if err := w.cutover(ctx, job, lg); err != nil {
+	mainAway, err := w.cutover(ctx, job, lg)
+	if err != nil {
 		lg.Error("DNS update failed: %v", err)
 		_ = w.st.Save(job)
 		return err
+	}
+	if mainAway && len(job.Target.Report.DNSSwitched) == 0 {
+		_ = w.st.Save(job)
+		return fmt.Errorf("nothing changed: no domain of this account points at the cPanel server (see the follow-ups)")
 	}
 	now := time.Now()
 	job.Status = store.DNSUpdated
