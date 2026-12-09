@@ -69,14 +69,16 @@ export const api = {
   remove: (ids: number[], removed: boolean) => post<{ changed: number; skipped: number }>("/jobs/remove", { ids, removed }),
   /** Turn "update DNS" off (skip: true) or back on for jobs. */
   skipDns: (ids: number[], skip: boolean) => post<{ changed: number }>("/jobs/skip-dns", { ids, skip }),
-  dnsEmailPreview: (id: number, to: string, lang: string) => {
+  dnsEmailPreview: (id: number, to: string, lang: string, reminder = false) => {
     const p = new URLSearchParams();
     if (to) p.set("to", to);
     if (lang) p.set("lang", lang);
+    if (reminder) p.set("reminder", "1");
     return request<DnsEmailPreview>(`/jobs/${id}/dns-email?${p.toString()}`);
   },
-  sendDnsEmail: (id: number, to: string, language: string) =>
-    post<{ job: Job; sentTo: string; ticket: string; ticketCreated: boolean }>(`/jobs/${id}/dns-email`, { to, language }),
+  /** The DNS instructions, or with reminder a reminder of them (counted as one of the scheduled reminders). */
+  sendDnsEmail: (id: number, to: string, language: string, reminder = false) =>
+    post<{ job: Job; sentTo: string; ticket: string; ticketCreated: boolean }>(`/jobs/${id}/dns-email`, { to, language, reminder }),
   migratedEmailPreview: (id: number, to: string, lang: string) => {
     const p = new URLSearchParams();
     if (to) p.set("to", to);

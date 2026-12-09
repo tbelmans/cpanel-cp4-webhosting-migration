@@ -1,11 +1,13 @@
 package mail
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/textproto"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sample(lang string) DNSChange {
@@ -36,6 +38,34 @@ func TestRenderEveryLanguage(t *testing.T) {
 	}
 	if _, err := (DNSChange{Domain: "x.be"}).Render(); err == nil {
 		t.Error("rendered without a target IP")
+	}
+}
+
+func TestRenderReminder(t *testing.T) {
+	sent := time.Date(2026, 12, 7, 10, 0, 0, 0, time.Local)
+	for _, lang := range Languages {
+		first, err := sample(lang).Render()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := sample(lang)
+		m.Reminder, m.SentOn = true, sent
+		r, err := m.Render()
+		if err != nil {
+			t.Fatalf("%s: %v", lang, err)
+		}
+		c := dnsChangeLanguages[lang]
+		if r.Subject == first.Subject || !strings.Contains(r.Subject, "flex-repair.be") {
+			t.Errorf("%s: reminder subject %q", lang, r.Subject)
+		}
+		for _, want := range []string{"2026", c.RemIntro, "195.225.166.14", "www.flex-repair.be"} {
+			if !strings.Contains(r.Text, want) {
+				t.Errorf("%s: reminder text lacks %q", lang, want)
+			}
+		}
+		if strings.Contains(r.Text, fmt.Sprintf(c.Moved, "flex-repair.be")) {
+			t.Errorf("%s: the reminder still opens with the first mail's text", lang)
+		}
 	}
 }
 

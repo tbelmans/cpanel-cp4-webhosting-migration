@@ -41,9 +41,11 @@ export function StatusBadge({ status }: { status: Status }) {
  * finished" mail once the site is live.
  */
 export function JobStatus({ job }: { job: Job }) {
-  let mail: { sent: string | null; to: string; what: string; extra?: string } | null = null;
+  let mail: { sent: string | null; to: string; what: string; extra?: string; more?: string } | null = null;
   if (job.status === "DNS_MANUAL_REQUIRED" && job.isXeniusNs === false) {
-    mail = { sent: job.dnsEmailSentAt, to: job.dnsEmailTo, what: "DNS mail", extra: job.dnsTicketNumber ? `ticket #${job.dnsTicketNumber}` : "" };
+    mail = { sent: job.dnsEmailSentAt, to: job.dnsEmailTo, what: "DNS mail", extra: job.dnsTicketNumber ? `ticket #${job.dnsTicketNumber}` : "",
+      more: job.dnsReminders > 0 ? `, ${job.dnsReminders} reminder${job.dnsReminders === 1 ? "" : "s"}` : "",
+    };
   } else if (job.status === "DNS_UPDATED") {
     mail = { sent: job.migratedEmailSentAt, to: job.migratedEmailTo, what: "Finished mail" };
   }
@@ -61,6 +63,7 @@ export function JobStatus({ job }: { job: Job }) {
         (mail.sent ? (
           <div className="mail-note score-good" title={[`Sent to ${mail.to}`, mail.extra].filter(Boolean).join(" · ")}>
             ✓ {mail.what} sent {fmtDate(mail.sent)}
+            {mail.more}
           </div>
         ) : (
           <div className="mail-note warn-text" title={["The customer has not been mailed yet", mail.extra && `${mail.extra} is open`].filter(Boolean).join(" · ")}>

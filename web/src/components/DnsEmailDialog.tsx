@@ -30,6 +30,8 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
   const toast = useToast();
   const [to, setTo] = useState(job.clientEmail);
   const [lang, setLang] = useState("");
+  // After the instructions went out, a reminder is what is usually sent.
+  const [reminder, setReminder] = useState(isDns && !!job.dnsEmailSentAt);
   const [debouncedTo, setDebouncedTo] = useState(to);
   useEffect(() => {
     const t = setTimeout(() => setDebouncedTo(to), 400);
@@ -37,8 +39,8 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
   }, [to]);
 
   const preview = useQuery({
-    queryKey: [isDns ? "dns-email" : "migrated-email", job.id, debouncedTo, lang],
-    queryFn: () => (isDns ? api.dnsEmailPreview(job.id, debouncedTo, lang) : api.migratedEmailPreview(job.id, debouncedTo, lang)),
+    queryKey: [isDns ? "dns-email" : "migrated-email", job.id, debouncedTo, lang, reminder],
+    queryFn: () => (isDns ? api.dnsEmailPreview(job.id, debouncedTo, lang, reminder) : api.migratedEmailPreview(job.id, debouncedTo, lang)),
     refetchInterval: false,
   });
   useEffect(() => {
@@ -46,10 +48,11 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
   }, [lang, preview.data]);
 
   const send = useMutation({
-    mutationFn: () => (isDns ? api.sendDnsEmail(job.id, to.trim(), lang) : api.sendMigratedEmail(job.id, to.trim(), lang)),
+    mutationFn: () => (isDns ? api.sendDnsEmail(job.id, to.trim(), lang, reminder) : api.sendMigratedEmail(job.id, to.trim(), lang)),
     onSuccess: (r) => {
       const ticket = r.ticketCreated ? `; ticket #${r.ticket} opened` : "";
-      toast("ok", (r.sentTo === to.trim() ? `${what} sent to ${r.sentTo}` : `Test mode: sent to ${r.sentTo} instead of ${to.trim()}`) + ticket);
+      const sent = reminder ? "Reminder" : what;
+      toast("ok", (r.sentTo === to.trim() ? `${sent} sent to ${r.sentTo}` : `Test mode: sent to ${r.sentTo} instead of ${to.trim()}`) + ticket);
       qc.invalidateQueries();
       onClose();
     },
@@ -61,7 +64,7 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
     if (!d) return;
     const again = d.sentAt ? `\n\nAlready sent on ${fmtDate(d.sentAt)} to ${d.sentTo}.` : "";
     const test = d.redirectTo ? `\n\nTest mode: it goes to ${d.redirectTo}, not to the customer.` : "";
-    const ticket = !isDns || !d.ticketReady
+    const ticket = !isDns || !d.ticketReady || reminder
       ? ""
       : d.redirectTo
         ? `\n\nA test ticket is opened in the help desk for ${d.redirectTo}.`
@@ -93,7 +96,9 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
         )}
         {isDns && d && d.mailReady && (
           <div className="notice">
-            {!d.ticketReady
+            {reminder
+              ? "A reminder opens no help desk ticket."
+              : !d.ticketReady
               ? "No help desk ticket is opened: migration.support (url, token, department_id, status_id, priority_id) is not set in config.json."
               : d.redirectTo
                 ? `Sending also opens a test ticket in the help desk, for ${d.redirectTo}.`
@@ -105,6 +110,17 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
         {d?.sentAt && (
           <div className="notice">
             Already sent on {fmtDate(d.sentAt)} to {d.sentTo}.
+            {isDns && (
+              <>
+                {" "}
+                {d.reminders ? `${d.reminders} reminder${d.reminders === 1 ? "" : "s"} since, the last on ${fmtDate(d.reminderAt)}. ` : "No reminder since. "}
+                {d.nextReminderAt
+                  ? `The next reminder goes by itself on ${fmtDate(d.nextReminderAt)}.`
+                  : (d.reminders ?? 0) >= 3
+                    ? "All three automatic reminders are sent."
+                    : "No reminder goes by itself (not waiting for the customer, dry run, or the DNS watch is off)."}
+              </>
+            )}
           </div>
         )}
 
@@ -113,6 +129,15 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
             To
             <input type="email" value={to} onChange={(e) => setTo(e.target.value)} placeholder="customer@example.be" />
           </label>
+          {isDns && job.dnsEmailSentAt && (
+            <label>
+              Send
+              <select value={reminder ? "reminder" : "again"} onChange={(e) => setReminder(e.target.value === "reminder")}>
+                <option value="reminder">A reminder</option>
+                <option value="again">The instructions again</option>
+              </select>
+            </label>
+          )}
           <label>
             Language
             <select value={lang} onChange={(e) => setLang(e.target.value)}>
@@ -139,7 +164,7 @@ export function DnsEmailDialog({ job, onClose, kind = "dns" }: { job: Job; onClo
         <div className="modal-actions">
           <button onClick={onClose}>Cancel</button>
           <button className="primary" onClick={submit} disabled={!d || !d.mailReady || !to.trim() || send.isPending}>
-            {send.isPending ? "Sending…" : d?.sentAt ? "Send again" : "Send email"}
+            {send.isPending ? "Sending…" : reminder ? "Send reminder" : d?.sentAt ? "Send again" : "Send email"}
           </button>
         </div>
       </div>

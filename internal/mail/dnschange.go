@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"strings"
+	"time"
 )
 
 // DNSChange asks a customer whose domain is on other nameservers to point
@@ -24,6 +25,10 @@ type DNSChange struct {
 	KeepMail []MailRecord
 	// MailMove is where the domain's own mail move is.
 	MailMove MailMoveState
+	// Reminder: the mail was sent on SentOn and the names still do not
+	// point at the new server.
+	Reminder bool
+	SentOn   time.Time
 }
 
 type dnsChangeCopy struct {
@@ -42,6 +47,7 @@ type dnsChangeCopy struct {
 	NoteMail                                                      string
 	NoteMailKeep, NoteMailMoved, NoteMailWaiting, NoteMailPlanned string
 	After                                                         string
+	RemSubject, RemSent, RemIntro                                 string // the reminder: subject, "sent on %s", what is still to do
 	Preview                                                       string
 	Signoff                                                       string
 }
@@ -66,6 +72,9 @@ var dnsChangeLanguages = map[string]dnsChangeCopy{
 		NoteMailWaiting: "Voor je e-mail stuurden we je op %s aparte records: zet die tegelijk, dan blijft je e-mail werken.",
 		NoteMailPlanned: "Je e-mail verhuist apart op %s; daarover krijg je een aparte mail.",
 		After:           "Je website draait al op de nieuwe server. Zodra de records aangepast zijn, komen bezoekers er vanzelf terecht; door caching kan dat enkele uren duren. Je hoeft ons niets te laten weten.",
+		RemSubject:      "Herinnering: pas de DNS van %s aan",
+		RemSent:         "Op %s stuurden we je de records hieronder.",
+		RemIntro:        "We zien nog geen wijziging: je domeinnaam wijst nog naar de oude server, dus je bezoekers komen nog niet op je website op het nieuwe platform terecht. Wil je deze records aanpassen bij de partij die je DNS beheert?",
 		Preview:         "Bekijk je website op de nieuwe server",
 		Signoff:         "Vragen of hulp nodig? Antwoord gerust op deze mail.",
 	},
@@ -88,6 +97,9 @@ var dnsChangeLanguages = map[string]dnsChangeCopy{
 		NoteMailWaiting: "Pour votre messagerie, nous vous avons envoyé le %s des enregistrements séparés : modifiez-les en même temps, ainsi vos e-mails continuent de fonctionner.",
 		NoteMailPlanned: "Votre messagerie déménage séparément le %s ; vous recevrez un e-mail séparé à ce sujet.",
 		After:           "Votre site tourne déjà sur le nouveau serveur. Dès que les enregistrements sont modifiés, les visiteurs y arrivent automatiquement ; à cause du cache, cela peut prendre quelques heures. Vous n'avez pas besoin de nous prévenir.",
+		RemSubject:      "Rappel : modifiez le DNS de %s",
+		RemSent:         "Le %s, nous vous avons envoyé les enregistrements ci-dessous.",
+		RemIntro:        "Nous ne voyons pas encore de changement : votre nom de domaine pointe encore vers l'ancien serveur, vos visiteurs n'arrivent donc pas encore sur votre site sur la nouvelle plateforme. Pouvez-vous modifier ces enregistrements chez le gestionnaire de votre DNS ?",
 		Preview:         "Voir votre site sur le nouveau serveur",
 		Signoff:         "Une question ou besoin d'aide ? Répondez simplement à cet e-mail.",
 	},
@@ -110,6 +122,9 @@ var dnsChangeLanguages = map[string]dnsChangeCopy{
 		NoteMailWaiting: "For your email we sent you separate records on %s: set those at the same time, so your email keeps working.",
 		NoteMailPlanned: "Your email moves separately on %s; you will get a separate mail about it.",
 		After:           "Your website is already running on the new server. As soon as the records are changed, visitors reach it on their own; caching can make that take a few hours. There is no need to let us know.",
+		RemSubject:      "Reminder: update the DNS of %s",
+		RemSent:         "On %s we sent you the records below.",
+		RemIntro:        "We do not see a change yet: your domain still points to the old server, so your visitors do not reach your website on the new platform yet. Could you change these records with whoever manages your DNS?",
 		Preview:         "View your website on the new server",
 		Signoff:         "Questions or need a hand? Just reply to this email.",
 	},
@@ -217,6 +232,13 @@ func (m DNSChange) Render() (Message, error) {
 	if p := mailMoveLine(lang, MailMoveState{Planned: m.MailMove.Planned}, "", "", c.NoteMailPlanned); p != "" && !m.MailMove.Moved && !m.MailMove.Waiting {
 		noteMail += " " + p
 	}
+	subject, moved := fmt.Sprintf(c.Subject, m.Domain), fmt.Sprintf(c.Moved, m.Domain)
+	if m.Reminder {
+		subject, moved = fmt.Sprintf(c.RemSubject, m.Domain), c.RemIntro
+		if !m.SentOn.IsZero() {
+			moved = fmt.Sprintf(c.RemSent, mailMoveCopyFor(lang).longDate(m.SentOn.Local())) + " " + moved
+		}
+	}
 	preview := m.PreviewURL
 	if preview != "" && !strings.HasPrefix(preview, "http://") && !strings.HasPrefix(preview, "https://") {
 		preview = "https://" + preview
@@ -224,7 +246,7 @@ func (m DNSChange) Render() (Message, error) {
 	data := map[string]any{
 		"Heading":    fmt.Sprintf(c.Heading, m.Domain),
 		"Greeting":   greeting,
-		"Moved":      fmt.Sprintf(c.Moved, m.Domain),
+		"Moved":      moved,
 		"External":   fmt.Sprintf(c.External, ns),
 		"Callout":    c.Callout,
 		"ColType":    c.ColType,
@@ -259,5 +281,5 @@ func (m DNSChange) Render() (Message, error) {
 	}
 	fmt.Fprintf(&t, "\n%s\n\nXenius BV\n", c.Signoff)
 
-	return Message{To: m.To, Subject: fmt.Sprintf(c.Subject, m.Domain), HTML: html, Text: t.String()}, nil
+	return Message{To: m.To, Subject: subject, HTML: html, Text: t.String()}, nil
 }

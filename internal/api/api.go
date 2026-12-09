@@ -22,7 +22,6 @@ import (
 	"github.com/xenius/cpanel-migration/internal/discovery"
 	"github.com/xenius/cpanel-migration/internal/mail"
 	"github.com/xenius/cpanel-migration/internal/store"
-	"github.com/xenius/cpanel-migration/internal/supportpal"
 	"github.com/xenius/cpanel-migration/internal/worker"
 )
 
@@ -1647,39 +1646,22 @@ func (s *Server) dnsEmailJob(w http.ResponseWriter, r *http.Request) (*store.Job
 		s.fail(w, err)
 		return nil, false
 	}
-	if job.IsXeniusNS == nil || *job.IsXeniusNS {
-		writeErr(w, http.StatusConflict, "only for domains on nameservers Xenius does not manage (checked in the DNS step)")
-		return nil, false
-	}
-	if job.TargetServerIP == "" {
-		writeErr(w, http.StatusConflict, "this account has no CP4 server yet")
+	if err := worker.DNSMailable(job); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
 		return nil, false
 	}
 	return job, true
 }
 
-func (s *Server) dnsChangeMail(ctx context.Context, job *store.Job, to, lang string) (mail.Message, string, string, error) {
-	if to == "" {
-		to = job.ClientEmail
-	}
-	if lang == "" {
-		lang = job.ClientLanguage
-	}
-	lang = mail.LanguageFor(lang)
-	m, err := mail.DNSChange{
-		To: to, ClientName: job.ClientName, Domain: job.Domain, Nameservers: job.Nameservers,
-		TargetIP: job.TargetServerIP, PreviewURL: job.CP4DemoURL, Language: lang, Hosts: worker.PendingHosts(job),
-		KeepMail: s.wk.WebsiteKeepMail(ctx, job), MailMove: s.wk.MailMoveOf(job.ID, job.Domain),
-	}.Render()
-	return m, to, lang, err
-}
-
+// dnsEmailPreview renders the "change your DNS" mail, or with reminder=1
+// its reminder, as it would be sent.
 func (s *Server) dnsEmailPreview(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.dnsEmailJob(w, r)
 	if !ok {
 		return
 	}
-	m, to, lang, err := s.dnsChangeMail(r.Context(), job, r.URL.Query().Get("to"), r.URL.Query().Get("lang"))
+	q := r.URL.Query()
+	m, to, lang, err := s.wk.DNSChangeMail(r.Context(), job, q.Get("to"), q.Get("lang"), q.Get("reminder") == "1")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1688,11 +1670,14 @@ func (s *Server) dnsEmailPreview(w http.ResponseWriter, r *http.Request) {
 		"to": to, "language": lang, "languages": mail.Languages,
 		"subject": m.Subject, "html": mail.PreviewHTML(m.HTML), "text": m.Text,
 		"sentAt": job.DNSEmailSentAt, "sentTo": job.DNSEmailTo,
+		"reminders": job.DNSReminders, "reminderAt": job.DNSReminderAt, "nextReminderAt": s.wk.NextDNSReminder(job),
 		"mailReady": s.cfg.Migration.SMTP.Ready(), "redirectTo": s.cfg.Migration.SMTP.RedirectTo,
 		"ticketReady": s.cfg.Migration.Support.Ready(), "ticketNumber": job.DNSTicketNumber,
 	})
 }
 
+// dnsEmailSend sends the "change your DNS" mail, or with reminder its
+// reminder (which counts as one of the scheduled reminders).
 func (s *Server) dnsEmailSend(w http.ResponseWriter, r *http.Request) {
 	job, ok := s.dnsEmailJob(w, r)
 	if !ok {
@@ -1701,75 +1686,29 @@ func (s *Server) dnsEmailSend(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		To       string `json:"to"`
 		Language string `json:"language"`
+		Reminder bool   `json:"reminder"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	m, to, lang, err := s.dnsChangeMail(r.Context(), job, strings.TrimSpace(body.To), body.Language)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	if body.Reminder && job.DNSEmailSentAt == nil {
+		writeErr(w, http.StatusConflict, "the DNS instructions were never sent: send them first")
 		return
 	}
-	if to == "" {
-		writeErr(w, http.StatusBadRequest, "no recipient: this client has no email address")
-		return
-	}
-	smtp := s.cfg.Migration.SMTP
-	if !smtp.Ready() {
+	if !s.cfg.Migration.SMTP.Ready() {
 		writeErr(w, http.StatusConflict, "mail is not configured (migration.smtp host and from)")
 		return
 	}
-	// The ticket comes first: when the help desk refuses it nothing was
-	// mailed yet and the operator can simply send again. One ticket per
-	// account: sending the mail again does not open a second one.
-	ticket := job.DNSTicketNumber
-	ticketCreated := false
-	if sup := s.cfg.Migration.Support; sup.Ready() && (ticket == "" || smtp.RedirectTo != "") {
-		t := supportpal.Ticket{UserEmail: to, UserName: job.ClientName, Subject: m.Subject, Text: m.Text}
-		if smtp.RedirectTo != "" {
-			// Test mode, as for the mail: not in the customer's name.
-			t = supportpal.Ticket{UserEmail: smtp.RedirectTo, Subject: "[TEST → " + to + "] " + m.Subject, Text: m.Text}
-		}
-		tk, err := supportpal.CreateTicket(r.Context(), sup, t)
-		if err != nil {
-			_ = s.st.AddEvent(job.ID, "error", "OPERATOR", "help desk ticket for the DNS change failed, nothing mailed: "+err.Error())
-			writeErr(w, http.StatusBadGateway, err.Error()+" — nothing was mailed")
-			return
-		}
-		ticket, ticketCreated = tk.Number, true
-		tnote := fmt.Sprintf("help desk ticket #%s opened for %s", tk.Number, t.UserEmail)
-		if tk.Warning != "" {
-			_ = s.st.AddEvent(job.ID, "warn", "OPERATOR", "help desk ticket #"+tk.Number+": "+tk.Warning)
-		}
-		if smtp.RedirectTo != "" {
-			tnote += " — test mode, not in the customer's name"
-		} else if err := s.st.MarkDNSTicket(job.ID, tk.ID, tk.Number); err != nil {
-			s.fail(w, err)
-			return
-		}
-		_ = s.st.AddEvent(job.ID, "info", "OPERATOR", tnote)
-		log.Printf("job %d %s: %s", job.ID, job.Domain, tnote)
+	if strings.TrimSpace(body.To) == "" && job.ClientEmail == "" {
+		writeErr(w, http.StatusBadRequest, "no recipient: this client has no email address")
+		return
 	}
-	sentTo, err := mail.Send(smtp, m)
+	res, err := s.wk.SendDNSChange(r.Context(), job, strings.TrimSpace(body.To), body.Language, body.Reminder, true)
 	if err != nil {
-		msg := "DNS instructions mail to " + to + " failed: " + err.Error()
-		if ticketCreated {
-			msg += fmt.Sprintf(" (ticket #%s was opened; send again to mail the customer)", ticket)
-		}
-		_ = s.st.AddEvent(job.ID, "error", "OPERATOR", msg)
-		writeErr(w, http.StatusBadGateway, msg)
+		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	note := fmt.Sprintf("DNS instructions mailed to %s (%s)", to, lang)
-	if sentTo != to {
-		note += " — test mode, delivered to " + sentTo
-	} else if err := s.st.MarkDNSEmailSent(job.ID, to); err != nil {
-		s.fail(w, err)
-		return
-	}
-	_ = s.st.AddEvent(job.ID, "info", "OPERATOR", note)
-	log.Printf("job %d %s: %s", job.ID, job.Domain, note)
 	job, _ = s.st.Get(job.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"job": job, "sentTo": sentTo, "ticket": ticket, "ticketCreated": ticketCreated})
+	writeJSON(w, http.StatusOK, map[string]any{"job": job, "sentTo": res.SentTo, "ticket": res.Ticket, "ticketCreated": res.TicketCreated})
 }

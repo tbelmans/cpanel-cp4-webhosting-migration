@@ -120,6 +120,9 @@ export interface Job {
   /** When the "change your DNS" mail was last sent, and to whom. */
   dnsEmailSentAt: string | null;
   dnsEmailTo: string;
+  /** Reminders of that mail sent while the customer's DNS is waited for (3, 7 and 14 days after it), and the last one. */
+  dnsReminders: number;
+  dnsReminderAt: string | null;
   /** Help desk ticket opened with that mail: 0 and "" without one. */
   dnsTicketId: number;
   dnsTicketNumber: string;
@@ -181,6 +184,10 @@ export interface DnsEmailPreview {
   text: string;
   sentAt: string | null;
   sentTo: string;
+  /** DNS mail only: reminders sent, the last one, and when the DNS watch sends the next (null: none). */
+  reminders?: number;
+  reminderAt?: string | null;
+  nextReminderAt?: string | null;
   mailReady: boolean;
   redirectTo: string;
   /** The help desk is configured: sending also opens a ticket. */

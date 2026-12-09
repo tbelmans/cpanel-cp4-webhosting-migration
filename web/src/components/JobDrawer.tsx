@@ -111,7 +111,12 @@ function Detail({ job, config }: { job: Job; config: Config | undefined }) {
     ["Diff score", <span className={score.cls}>{score.text}</span>],
     [
       "DNS email",
-      job.dnsEmailSentAt ? `sent ${fmtDate(job.dnsEmailSentAt)} to ${job.dnsEmailTo}` : job.isXeniusNs === false ? "not sent" : "—",
+      job.dnsEmailSentAt
+        ? `sent ${fmtDate(job.dnsEmailSentAt)} to ${job.dnsEmailTo}` +
+          (job.dnsReminders > 0 ? `; ${job.dnsReminders} reminder${job.dnsReminders === 1 ? "" : "s"}, last ${fmtDate(job.dnsReminderAt)}` : "")
+        : job.isXeniusNs === false
+          ? "not sent"
+          : "—",
     ],
     ["DNS ticket", job.dnsTicketNumber ? `#${job.dnsTicketNumber}` : "—"],
     [

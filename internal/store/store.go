@@ -105,6 +105,8 @@ const schema = `CREATE TABLE IF NOT EXISTS migration_jobs (
 	dns_ticket_number   VARCHAR(32)  NOT NULL DEFAULT '',
 	migrated_email_sent_at DATETIME  NULL,
 	migrated_email_to   VARCHAR(255) NOT NULL DEFAULT '',
+	dns_reminders       INT          NOT NULL DEFAULT 0,
+	dns_reminder_at     DATETIME     NULL,
 	target_json         TEXT         NULL,
 	created_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	updated_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -345,6 +347,11 @@ type Job struct {
 	// that mail (0 and "" without one).
 	DNSTicketID     int    `json:"dnsTicketId"`
 	DNSTicketNumber string `json:"dnsTicketNumber"`
+	// DNSReminders counts the reminders of that mail sent while the
+	// customer's DNS is waited for (by the DNS watch or an operator), and
+	// DNSReminderAt is the last one.
+	DNSReminders  int        `json:"dnsReminders"`
+	DNSReminderAt *time.Time `json:"dnsReminderAt"`
 	// MigratedEmailSentAt is when the customer was told the migration is
 	// finished, and MigratedEmailTo where that mail went.
 	MigratedEmailSentAt *time.Time `json:"migratedEmailSentAt"`
@@ -485,6 +492,8 @@ func Open(db *sql.DB) (*Store, error) {
 		{"migration_jobs", "dns_ticket_number", "ADD COLUMN dns_ticket_number VARCHAR(32) NOT NULL DEFAULT '' AFTER dns_ticket_id"},
 		{"migration_jobs", "migrated_email_sent_at", "ADD COLUMN migrated_email_sent_at DATETIME NULL AFTER dns_ticket_number"},
 		{"migration_jobs", "migrated_email_to", "ADD COLUMN migrated_email_to VARCHAR(255) NOT NULL DEFAULT '' AFTER migrated_email_sent_at"},
+		{"migration_jobs", "dns_reminders", "ADD COLUMN dns_reminders INT NOT NULL DEFAULT 0 AFTER migrated_email_to"},
+		{"migration_jobs", "dns_reminder_at", "ADD COLUMN dns_reminder_at DATETIME NULL AFTER dns_reminders"},
 		// The mail move (see mailmove.go): plan, phase and switch of an
 		// account's mail.
 		{"migration_mail_jobs", "planned_at", "ADD COLUMN planned_at DATETIME NULL"},
@@ -547,7 +556,7 @@ func (s *Store) DB() *sql.DB { return s.db }
 const jobColumns = `id, hosting_id, domain, client_id, client_name, client_email, cpanel_user, source_server,
 	cp4_organisation_id, cp4_project_id, cp4_website_id, cp4_demo_url, target_server_ip,
 	status, next_step, failed_step, error_code, COALESCE(error_message, ''), COALESCE(nameservers_json, ''),
-	is_xenius_ns, diff_score, COALESCE(verification_notes, ''), COALESCE(diff_preview, ''), attempts, selected, removed_at, removed_reason, skip_dns, client_language, dns_email_sent_at, dns_email_to, dns_ticket_id, dns_ticket_number, migrated_email_sent_at, migrated_email_to,
+	is_xenius_ns, diff_score, COALESCE(verification_notes, ''), COALESCE(diff_preview, ''), attempts, selected, removed_at, removed_reason, skip_dns, client_language, dns_email_sent_at, dns_email_to, dns_ticket_id, dns_ticket_number, migrated_email_sent_at, migrated_email_to, dns_reminders, dns_reminder_at,
 	COALESCE(target_json, ''), created_at, updated_at, completed_at`
 
 type scanner interface{ Scan(...any) error }
@@ -562,12 +571,13 @@ func scanJob(r scanner) (*Job, error) {
 		completed       sql.NullTime
 		removed         sql.NullTime
 		dnsMail         sql.NullTime
+		dnsReminder     sql.NullTime
 		migratedMail    sql.NullTime
 	)
 	err := r.Scan(&j.ID, &j.HostingID, &j.Domain, &j.ClientID, &j.ClientName, &j.ClientEmail, &j.CPanelUser, &j.SourceServer,
 		&org, &proj, &web, &j.CP4DemoURL, &j.TargetServerIP,
 		&j.Status, &j.NextStep, &j.FailedStep, &j.ErrorCode, &j.ErrorMessage, &nsJSON,
-		&isX, &score, &j.VerificationNotes, &j.DiffPreview, &j.Attempts, &j.Selected, &removed, &j.RemovedReason, &j.SkipDNS, &j.ClientLanguage, &dnsMail, &j.DNSEmailTo, &j.DNSTicketID, &j.DNSTicketNumber, &migratedMail, &j.MigratedEmailTo,
+		&isX, &score, &j.VerificationNotes, &j.DiffPreview, &j.Attempts, &j.Selected, &removed, &j.RemovedReason, &j.SkipDNS, &j.ClientLanguage, &dnsMail, &j.DNSEmailTo, &j.DNSTicketID, &j.DNSTicketNumber, &migratedMail, &j.MigratedEmailTo, &j.DNSReminders, &dnsReminder,
 		&tgtJSON, &j.CreatedAt, &j.UpdatedAt, &completed)
 	if err != nil {
 		return nil, err
@@ -586,6 +596,9 @@ func scanJob(r scanner) (*Job, error) {
 	}
 	if dnsMail.Valid {
 		j.DNSEmailSentAt = &dnsMail.Time
+	}
+	if dnsReminder.Valid {
+		j.DNSReminderAt = &dnsReminder.Time
 	}
 	if migratedMail.Valid {
 		j.MigratedEmailSentAt = &migratedMail.Time
@@ -1342,6 +1355,12 @@ func (s *Store) ReconcileActive(active, excluded map[int]bool) (Reconciled, erro
 // MarkDNSEmailSent records that the customer was mailed to change DNS.
 func (s *Store) MarkDNSEmailSent(id int, to string) error {
 	_, err := s.db.Exec(`UPDATE migration_jobs SET dns_email_sent_at = UTC_TIMESTAMP(), dns_email_to = ? WHERE id = ?`, to, id)
+	return err
+}
+
+// CountDNSReminder records a reminder of the "change your DNS" mail.
+func (s *Store) CountDNSReminder(id int, at time.Time) error {
+	_, err := s.db.Exec(`UPDATE migration_jobs SET dns_reminders = dns_reminders + 1, dns_reminder_at = ? WHERE id = ?`, at.UTC(), id)
 	return err
 }
 

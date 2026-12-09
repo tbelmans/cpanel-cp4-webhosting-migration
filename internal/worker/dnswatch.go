@@ -34,8 +34,10 @@ func (w *Worker) WatchDNS(ctx context.Context) {
 	}
 }
 
-// checkManualDNS is one round of WatchDNS. Dry run changes nothing, so it
-// does not look either.
+// checkManualDNS is one round of WatchDNS: the accounts whose customer
+// changed DNS are completed, the others get the DNS instructions mail and
+// its reminders (dnsmail.go). Dry run changes nothing, so it does not look
+// either.
 func (w *Worker) checkManualDNS(ctx context.Context) {
 	if w.DryRun() {
 		return
@@ -50,7 +52,9 @@ func (w *Worker) checkManualDNS(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			w.checkCustomerDNS(ctx, job)
+			if !w.checkCustomerDNS(ctx, job) {
+				w.remindCustomerDNS(ctx, job, time.Now())
+			}
 		}
 		if len(jobs) < 200 {
 			return
@@ -66,9 +70,10 @@ func (w *Worker) checkManualDNS(ctx context.Context) {
 //
 // Only the target report is saved, and the status is changed with a
 // guarded update: an operator may act on the job at the same moment.
-func (w *Worker) checkCustomerDNS(ctx context.Context, job *store.Job) {
+// done reports whether the job no longer waits for the customer.
+func (w *Worker) checkCustomerDNS(ctx context.Context, job *store.Job) (done bool) {
 	if job.TargetServerIP == "" {
-		return
+		return false
 	}
 	t := &job.Target
 	domains := t.Report.Domains()
@@ -107,12 +112,12 @@ func (w *Worker) checkCustomerDNS(ctx context.Context, job *store.Job) {
 		changed = true
 	}
 	if !changed {
-		return
+		return false
 	}
 	w.enableHTTPS(ctx, job, func(string) []string { return resolvers }, 0, lg)
 	if err := w.st.SaveTarget(job.ID, job.Target); err != nil {
 		lg.Error("save: %v", err)
-		return
+		return true // not mailed on a report that could not be saved
 	}
 	var left []string
 	for _, d := range pending {
@@ -122,17 +127,18 @@ func (w *Worker) checkCustomerDNS(ctx context.Context, job *store.Job) {
 	}
 	if len(left) > 0 {
 		lg.Info("still waiting for the customer: %s", strings.Join(left, ", "))
-		return
+		return false
 	}
-	done, err := w.st.MarkDNSDone(job.ID)
+	marked, err := w.st.MarkDNSDone(job.ID)
 	if err != nil {
 		lg.Error("mark DNS as updated: %v", err)
-		return
+		return true
 	}
-	if done {
+	if marked {
 		lg.Info("DNS changed by the customer; migration complete")
 		w.NotifyMigrated(job.ID)
 	}
+	return true
 }
 
 const (

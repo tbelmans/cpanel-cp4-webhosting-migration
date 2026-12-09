@@ -75,6 +75,12 @@ func TestMailMigrationSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	if err := st.CountDNSReminder(jobID, now); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := st.Get(jobID); err != nil || j.DNSReminders != 1 || j.DNSReminderAt == nil || j.DNSReminderAt.Sub(now).Abs() > 2*time.Second {
+		t.Errorf("after CountDNSReminder = %+v, %v", j, err)
+	}
 	if err := st.ReplaceMailDomains(server, []MailDomainRow{
 		{CPanelUser: user, Domain: "zz-test.be", Mailboxes: 2, UsedBytes: 100, MXHere: true},
 		{CPanelUser: user, Domain: "zz-elsewhere.be", Mailboxes: 5, MXHere: false},
