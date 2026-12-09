@@ -550,14 +550,18 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 	}
 
 	// Files: two hops through a local staging copy (rsync has one remote
-	// side). The staging copy is kept until the job is verified, so a retry
-	// only transfers what changed.
+	// side). A copy that fails keeps it, so a retry only transfers what is
+	// missing; once the home is on CP4 it goes, or the queue fills the
+	// migration host's disk. A later DATA run fetches the home again.
 	stage := filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)) + "/"
 	if err := os.MkdirAll(stage, 0o700); err != nil {
 		return err
 	}
 	if err := w.copyHome(ctx, job, src, dst, stage, lg); err != nil {
 		return err
+	}
+	if err := os.RemoveAll(stage); err != nil {
+		lg.Warn("staging copy not removed: %v", err)
 	}
 
 	// Databases, streamed source → target without a local copy.
