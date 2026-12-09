@@ -44,7 +44,7 @@ bin/cpmigrate -config config.json serve      # dashboard on migration.listen + w
 
 **Closing a job as failed.** An account that cannot be finished (the domain is not registered, the customer left, …) can be ended from its detail panel with **Finish and mark as failed**, with a reason. The job becomes `CLOSED_FAILED`: it keeps its log and the step it stopped in, counts as finished ("Hide finished" hides it) and is not retried, neither from the job nor by **Retry failed**. Nothing changes in CP4, on the servers or in DNS. **Reopen** makes it an ordinary `FAILED` job again. Possible from `PENDING`, `FAILED`, `VERIFICATION_FAILED`, `VERIFIED` and `DNS_MANUAL_REQUIRED`.
 
-**Retry failed** (Servers tab) queues every `FAILED` job of the chosen server again, each from the step it failed in. Jobs without a CP4 organisation, failed verifications and closed jobs are left alone. **Retry all failed** (Errors tab) does the same for every server at once (`POST /api/jobs/retry-failed` with `{"all": true}`).
+**Retry failed** (Servers tab) queues every `FAILED` job of the chosen server again, each from the step it failed in. Jobs without a CP4 organisation, failed verifications and closed jobs are left alone. **Retry all failed** (Errors tab) does the same for every server at once, and also takes the failed verifications (`VERIFICATION_FAILED`), which run VERIFY again (`POST /api/jobs/retry-failed` with `{"all": true}`).
 
 `dry_run` (on by default) runs only the read-only part: package and project
 lookups, source inspection and the NS check. The job then goes back to

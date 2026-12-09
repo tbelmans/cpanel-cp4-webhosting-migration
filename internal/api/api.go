@@ -1081,8 +1081,9 @@ func resumeStep(job *store.Job) string {
 }
 
 // retryFailed sends every FAILED job of one server back to the queue, each
-// from the step it failed in. Jobs without a CP4 organisation stay: a retry
-// cannot get past that.
+// from the step it failed in. With all, it takes every server and the
+// failed verifications too (those run VERIFY again). Jobs without a CP4
+// organisation stay: a retry cannot get past that.
 func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Server string `json:"server"`
@@ -1098,11 +1099,15 @@ func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "give a server or all, not both")
 		return
 	}
+	statuses := []string{store.Failed}
+	if body.All {
+		statuses = append(statuses, store.VerificationFailed)
+	}
 	// The whole list first, page by page, before any job changes status:
-	// a job queued again leaves the FAILED list and would shift the pages.
+	// a job queued again leaves the list and would shift the pages.
 	var jobs []*store.Job
 	for {
-		page, _, err := s.st.List(store.Filter{Statuses: []string{store.Failed}, Server: body.Server, Limit: 1000, Offset: len(jobs)})
+		page, _, err := s.st.List(store.Filter{Statuses: statuses, Server: body.Server, Limit: 1000, Offset: len(jobs)})
 		if err != nil {
 			s.fail(w, err)
 			return
@@ -1123,7 +1128,7 @@ func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
 			skipped++
 			continue
 		}
-		ok, err := s.st.Transition(job.ID, []string{store.Failed}, store.Queued, step)
+		ok, err := s.st.Transition(job.ID, []string{job.Status}, store.Queued, step)
 		if err != nil {
 			s.fail(w, err)
 			return

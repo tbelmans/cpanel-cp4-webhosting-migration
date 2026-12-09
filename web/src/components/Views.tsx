@@ -268,13 +268,15 @@ export function ErrorsView({ onOpen }: { onOpen: Open }) {
   );
 }
 
-/** Queues every FAILED job of every server again, each from the step it
- * failed in; the per-server button on the Servers tab does one server. */
+/** Queues every FAILED job and every failed verification of every server
+ * again, each from the step it failed in (a verification runs VERIFY
+ * again); the per-server button on the Servers tab does one server's
+ * FAILED jobs. */
 function RetryAllFailed() {
   const qc = useQueryClient();
   const toast = useToast();
   const stats = useQuery({ queryKey: ["stats"], queryFn: api.stats });
-  const failed = stats.data?.failed ?? 0;
+  const failed = (stats.data?.failed ?? 0) + (stats.data?.verificationFailed ?? 0);
   const retry = useMutation({
     mutationFn: api.retryAllFailed,
     onSuccess: (r) => {
@@ -288,9 +290,9 @@ function RetryAllFailed() {
       <button
         disabled={retry.isPending || failed === 0}
         onClick={() => {
-          if (confirm(`Retry all ${failed} failed job(s) on every server? Each continues from the step it failed in.`)) retry.mutate();
+          if (confirm(`Retry all ${failed} failed job(s) and failed verification(s) on every server? Each continues from the step it failed in; a failed verification is checked again.`)) retry.mutate();
         }}
-        title="Queues every FAILED job again, from the step it failed in. Jobs without a CP4 organisation, failed verifications and jobs closed as failed are left alone."
+        title="Queues every FAILED job and every failed verification again, from the step it failed in. Jobs without a CP4 organisation and jobs closed as failed are left alone."
       >
         Retry all failed ({failed})
       </button>
