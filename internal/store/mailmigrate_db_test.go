@@ -198,6 +198,27 @@ func TestMailMigrationSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Moved: counted per server once the mail has switched, with the
+	// mailboxes in CP4 (info@ only).
+	if sums, err := st.MailSummaries(); err != nil || sums[server].MovedAccounts != 0 {
+		t.Errorf("MailSummaries before the switch = %+v, %v", sums[server], err)
+	}
+	for _, c := range []struct {
+		phase    string
+		catching int
+	}{{MoveCatchingUp, 1}, {MoveMoved, 0}} {
+		if _, err := db.Exec(`UPDATE migration_mail_jobs SET phase = ? WHERE job_id = ?`, c.phase, jobID); err != nil {
+			t.Fatal(err)
+		}
+		sums, err := st.MailSummaries()
+		if v := sums[server]; err != nil || v.MovedAccounts != 1 || v.MovedMailboxes != 1 || v.CatchingUp != c.catching || v.Mailboxes != 2 {
+			t.Errorf("MailSummaries (%s) = %+v, %v", c.phase, v, err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE migration_mail_jobs SET phase = '' WHERE job_id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+
 	// The copy: queue, claim, a restart, the result per mailbox and account.
 	for i := 0; i < 2; i++ {
 		if n, err := st.QueueCopy([]int{jobID}); err != nil || n != 1-i {

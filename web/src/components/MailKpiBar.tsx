@@ -2,8 +2,8 @@ import { fmtBytes, fmtDate, fmtShortDate } from "../format";
 import { useMailScan, useMailServers } from "./mail";
 
 /**
- * The header of the Mail page: what the last scans found on all cPanel
- * servers together, where the other pages show how far the migration is.
+ * The header of the Mail page: how many mailboxes and accounts have moved
+ * to CP4, and what the last scans found on all cPanel servers together.
  */
 export function MailKpiBar() {
   const { servers, scanning, isError } = useMailServers();
@@ -16,8 +16,24 @@ export function MailKpiBar() {
   const oldest = scanned.map((s) => s.scannedAt!).sort()[0];
   const num = (n: number) => (none ? "—" : n.toLocaleString("nl-BE"));
   const unlimited = sum((s) => s.unlimited);
+  const accounts = sum((s) => s.accounts);
+  const mailboxes = sum((s) => s.mailboxes);
+  const movedAccounts = sum((s) => s.movedAccounts);
+  const movedMailboxes = sum((s) => s.movedMailboxes);
+  const catchingUp = sum((s) => s.catchingUp);
+  const pct = mailboxes > 0 ? Math.min(100, (movedMailboxes / mailboxes) * 100) : 0;
   const stats: { value: string; label: string; hint?: string }[] = [
-    { value: num(sum((s) => s.accounts)), label: "Accounts with mail" },
+    {
+      value: `${movedAccounts.toLocaleString("nl-BE")} / ${num(accounts)}`,
+      label: "Accounts moved to CP4",
+      hint: "Accounts whose mail domains switched to CP4: their mail is delivered there",
+    },
+    {
+      value: catchingUp.toLocaleString("nl-BE"),
+      label: "Of those still catching up",
+      hint: "Switched; the catch-up copies of mail that still reached cPanel are running",
+    },
+    { value: num(sum((s) => s.domains)), label: "Mail domains" },
     { value: none ? "—" : fmtBytes(sum((s) => s.quotaBytes)), label: "Total quota", hint: "The quotas of all mailboxes that have one, added up" },
     { value: num(unlimited), label: "Mailboxes without quota", hint: "They are not in the total quota" },
     { value: none ? "—" : fmtBytes(sum((s) => s.usedBytes)), label: "In use" },
@@ -61,8 +77,13 @@ export function MailKpiBar() {
       </div>
 
       <div className="hero-figure">
-        <span className="hero-num">{num(sum((s) => s.mailboxes))}</span>
-        <span className="hero-of">mailboxes on {num(sum((s) => s.domains))} domains</span>
+        <span className="hero-num">{movedMailboxes.toLocaleString("nl-BE")}</span>
+        <span className="hero-of">of {num(mailboxes)} mailboxes moved to CP4</span>
+        {!none && <span className="hero-pct">{pct.toFixed(1)}%</span>}
+      </div>
+      <div className="flow" aria-hidden="true">
+        {movedMailboxes > 0 && <span className="flow-seg seg-live" style={{ flex: movedMailboxes }} />}
+        <span className="flow-seg seg-todo" style={{ flex: Math.max(mailboxes - movedMailboxes, 1) }} />
       </div>
       <ul className="legend legend-plain">
         {stats.map((t) => (
@@ -72,7 +93,7 @@ export function MailKpiBar() {
           </li>
         ))}
       </ul>
-      <p className="hero-note">Mailboxes of the accounts in the job list, for domains whose MX points at their cPanel server. A scan only reads on the servers.</p>
+      <p className="hero-note">Mailboxes of the accounts in the job list, for domains whose MX points at their cPanel server. Moved: the mailboxes in CP4 of accounts whose mail domains switched. A scan only reads on the servers.</p>
     </section>
   );
 }

@@ -276,6 +276,10 @@ export interface MailServer {
   /** Left out of the numbers above: domains with mailboxes here whose MX points elsewhere. */
   elsewhereDomains: number;
   elsewhereMailboxes: number;
+  /** Accounts whose mail domains switched to CP4 (catching up or done), their mailboxes in CP4, and how many of those accounts still get catch-up copies. */
+  movedAccounts: number;
+  movedMailboxes: number;
+  catchingUp: number;
   /** null: never scanned. */
   scannedAt: string | null;
   /** Accounts asked for in the last scan, and how many the server gave no answer for. */

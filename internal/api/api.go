@@ -343,6 +343,7 @@ func (s *Server) mailServers(w http.ResponseWriter, r *http.Request) {
 			"server": name, "scanning": scanning[name], "accounts": v.Accounts, "domains": v.Domains, "mailboxes": v.Mailboxes,
 			"suspended": v.Suspended, "unlimited": v.Unlimited, "quotaBytes": v.QuotaBytes, "usedBytes": v.UsedBytes,
 			"elsewhereDomains": v.ElsewhereDomains, "elsewhereMailboxes": v.ElsewhereMailboxes,
+			"movedAccounts": v.MovedAccounts, "movedMailboxes": v.MovedMailboxes, "catchingUp": v.CatchingUp,
 			"scannedAt": nil, "checked": 0, "failed": 0, "error": "",
 		}
 		if scan, ok, err := s.st.MailScanOf(name); err != nil {

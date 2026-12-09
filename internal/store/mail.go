@@ -47,6 +47,12 @@ type MailServerSummary struct {
 	// points elsewhere, and their mailboxes.
 	ElsewhereDomains   int `json:"elsewhereDomains"`
 	ElsewhereMailboxes int `json:"elsewhereMailboxes"`
+	// Moved: accounts whose mail domains have switched to CP4 (catching up
+	// or done) and their mailboxes in CP4. CatchingUp of them still get
+	// catch-up copies.
+	MovedAccounts  int `json:"movedAccounts"`
+	MovedMailboxes int `json:"movedMailboxes"`
+	CatchingUp     int `json:"catchingUp"`
 }
 
 // MailScan is how a server's last scan went.
@@ -163,7 +169,30 @@ func (s *Store) MailSummaries() (map[string]MailServerSummary, error) {
 		}
 		out[v.Server] = v
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	moved, err := s.db.Query(`SELECT j.source_server, COUNT(*), COALESCE(SUM(mj.phase = ?), 0), COALESCE(SUM(b.n), 0)
+		FROM migration_mail_jobs mj
+		JOIN migration_jobs j ON j.id = mj.job_id
+		LEFT JOIN (SELECT job_id, COUNT(*) AS n FROM migration_mailboxes WHERE status = ? GROUP BY job_id) b ON b.job_id = mj.job_id
+		WHERE mj.phase IN (?, ?) AND `+jobListed+`
+		GROUP BY j.source_server`, MoveCatchingUp, ItemCreated, MoveCatchingUp, MoveMoved)
+	if err != nil {
+		return nil, err
+	}
+	defer moved.Close()
+	for moved.Next() {
+		var server string
+		var accounts, catching, boxes int
+		if err := moved.Scan(&server, &accounts, &catching, &boxes); err != nil {
+			return nil, err
+		}
+		v := out[server]
+		v.Server, v.MovedAccounts, v.CatchingUp, v.MovedMailboxes = server, accounts, catching, boxes
+		out[server] = v
+	}
+	return out, moved.Err()
 }
 
 func mailScanKey(server string) string { return "mail_scan:" + server }
