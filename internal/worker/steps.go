@@ -1411,6 +1411,18 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 	if err != nil {
 		return err
 	}
+	// aaaa is the address the AAAA records get: the target's IPv6 only when
+	// it answers. CP4 can list an IPv6 for a server that refuses every
+	// connection on it, and visitors whose IPv6 works then reach nothing.
+	// v6 itself stays in ours below, so an AAAA on it from an earlier run
+	// counts as ours and is removed rather than seen as another platform.
+	aaaa, noV6 := v6, "target has no IPv6"
+	if v6 != "" {
+		if err := probeV6(ctx, v6); err != nil {
+			aaaa, noV6 = "", fmt.Sprintf("the target's IPv6 %s does not answer", v6)
+			lg.Warn("target IPv6 %s does not answer from the migration host (%v): no AAAA record for %s", v6, err, domain)
+		}
+	}
 	records, err := w.cp4.Records(ctx, zone.ID)
 	if err != nil {
 		return err
@@ -1500,18 +1512,19 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 		if err := w.setRecords(ctx, zone.ID, records, name, "A", v4, ttl, lg); err != nil {
 			return err
 		}
-		if v6 != "" {
-			if err := w.setRecords(ctx, zone.ID, records, name, "AAAA", v6, ttl, lg); err != nil {
+		if aaaa != "" {
+			if err := w.setRecords(ctx, zone.ID, records, name, "AAAA", aaaa, ttl, lg); err != nil {
 				return err
 			}
 		} else {
-			// An AAAA left on the old server would keep IPv6 visitors there.
+			// An AAAA left on the old server would keep IPv6 visitors there,
+			// and one on an IPv6 that does not answer sends them nowhere.
 			for _, r := range records {
 				if r.Type == "AAAA" && strings.EqualFold(r.Name, name) {
 					if err := w.cp4.DeleteRecord(ctx, zone.ID, r.ID); err != nil {
 						return fmt.Errorf("delete AAAA %s: %w", orAt(name), err)
 					}
-					lg.Info("deleted AAAA %s %s (target has no IPv6)", orAt(name), r.Content)
+					lg.Info("deleted AAAA %s %s (%s)", orAt(name), r.Content, noV6)
 				}
 			}
 		}
@@ -1520,6 +1533,25 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 	lg.Info("%s now points at %s", domain, v4)
 	return nil
 }
+
+// probeV6 reports whether a web server answers on its IPv6 address: a TCP
+// connection to ports 443 and 80. A migration host without IPv6 gets an
+// error too, and then no AAAA is set: IPv4 still reaches every visitor,
+// while an AAAA that does not answer leaves some of them with nothing.
+// A variable so tests can stand in for the network.
+var probeV6 = func(ctx context.Context, v6 string) error {
+	d := net.Dialer{Timeout: 5 * time.Second}
+	for _, port := range probeV6Ports {
+		c, err := d.DialContext(ctx, "tcp6", net.JoinHostPort(v6, port))
+		if err != nil {
+			return err
+		}
+		c.Close()
+	}
+	return nil
+}
+
+var probeV6Ports = []string{"443", "80"}
 
 // sameContent reports whether a record already holds content. Addresses are
 // compared as addresses: CP4 gives a server's IPv6 in full and may store
