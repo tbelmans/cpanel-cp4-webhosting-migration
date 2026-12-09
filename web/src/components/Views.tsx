@@ -1,4 +1,7 @@
 import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { api } from "../api";
+import { useToast } from "./Toasts";
 import type { Config, Job, RetryStep, Status } from "../types";
 import { ALL_STATUSES, RETRY_STEPS } from "../types";
 import { demoHref, fmtDate, fmtScore } from "../format";
@@ -257,7 +260,42 @@ export function ErrorsView({ onOpen }: { onOpen: Open }) {
       ),
     },
   ];
-  return <JobsTable statuses={ERROR_STATUSES} columns={columns} onOpen={onOpen} empty="No errors. 🎉" />;
+  return (
+    <>
+      <RetryAllFailed />
+      <JobsTable statuses={ERROR_STATUSES} columns={columns} onOpen={onOpen} empty="No errors. 🎉" />
+    </>
+  );
+}
+
+/** Queues every FAILED job of every server again, each from the step it
+ * failed in; the per-server button on the Servers tab does one server. */
+function RetryAllFailed() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const stats = useQuery({ queryKey: ["stats"], queryFn: api.stats });
+  const failed = stats.data?.failed ?? 0;
+  const retry = useMutation({
+    mutationFn: api.retryAllFailed,
+    onSuccess: (r) => {
+      toast("ok", `${r.queued} failed job(s) queued again${r.skipped ? `, ${r.skipped} skipped` : ""}`);
+      qc.invalidateQueries();
+    },
+    onError: (e: Error) => toast("error", e.message),
+  });
+  return (
+    <div className="row-actions retry-all">
+      <button
+        disabled={retry.isPending || failed === 0}
+        onClick={() => {
+          if (confirm(`Retry all ${failed} failed job(s) on every server? Each continues from the step it failed in.`)) retry.mutate();
+        }}
+        title="Queues every FAILED job again, from the step it failed in. Jobs without a CP4 organisation, failed verifications and jobs closed as failed are left alone."
+      >
+        Retry all failed ({failed})
+      </button>
+    </div>
+  );
 }
 
 export function DnsView({ onOpen, config }: { onOpen: Open; config: Config | undefined }) {

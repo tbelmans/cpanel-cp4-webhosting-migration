@@ -281,6 +281,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 td.wide { min-width: 280px; max-width: 520px; }
 td.empty { text-align: center; color: var(--muted); padding: 36px; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; cursor: default; }
+.retry-all { justify-content: flex-end; margin-bottom: 12px; }
 .retry { display: inline-flex; gap: 4px; vertical-align: middle; margin-right: 6px; }
 td:has(.retry) { white-space: nowrap; }
 td:has(.retry) .row-actions { flex-wrap: nowrap; }

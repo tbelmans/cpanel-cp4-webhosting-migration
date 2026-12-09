@@ -1086,19 +1086,35 @@ func resumeStep(job *store.Job) string {
 func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Server string `json:"server"`
+		// All takes the failed jobs of every server; asked for by name so a
+		// request that only forgot its server does not retry everything.
+		All bool `json:"all"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if body.Server == "" {
-		writeErr(w, http.StatusBadRequest, "give a server")
+	if (body.Server == "") == !body.All {
+		writeErr(w, http.StatusBadRequest, "give a server or all, not both")
 		return
 	}
-	jobs, _, err := s.st.List(store.Filter{Statuses: []string{store.Failed}, Server: body.Server, Limit: 1000})
-	if err != nil {
-		s.fail(w, err)
-		return
+	// The whole list first, page by page, before any job changes status:
+	// a job queued again leaves the FAILED list and would shift the pages.
+	var jobs []*store.Job
+	for {
+		page, _, err := s.st.List(store.Filter{Statuses: []string{store.Failed}, Server: body.Server, Limit: 1000, Offset: len(jobs)})
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		jobs = append(jobs, page...)
+		if len(page) < 1000 {
+			break
+		}
+	}
+	where := "this server"
+	if body.All {
+		where = "all servers"
 	}
 	queued, skipped := 0, 0
 	for _, job := range jobs {
@@ -1117,7 +1133,7 @@ func (s *Server) retryFailed(w http.ResponseWriter, r *http.Request) {
 			skipped++
 			continue
 		}
-		_ = s.st.AddEvent(job.ID, "info", "OPERATOR", "retry from "+step+" requested (all failed jobs on this server)")
+		_ = s.st.AddEvent(job.ID, "info", "OPERATOR", "retry from "+step+" requested (all failed jobs on "+where+")")
 		queued++
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"queued": queued, "skipped": skipped})

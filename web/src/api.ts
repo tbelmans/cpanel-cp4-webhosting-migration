@@ -153,6 +153,7 @@ export const api = {
   retry: (id: number, step?: RetryStep) => post<{ job: Job }>(`/jobs/${id}/retry`, step ? { step } : {}),
   /** Queue every FAILED job on a server again, each from the step it failed in. */
   retryFailed: (server: string) => post<{ queued: number; skipped: number }>("/jobs/retry-failed", { server }),
+  retryAllFailed: () => post<{ queued: number; skipped: number }>("/jobs/retry-failed", { all: true }),
   /** Give up on a job that cannot be finished; no retry takes it afterwards. */
   close: (id: number, reason: string) => post<{ job: Job }>(`/jobs/${id}/close`, { reason }),
   /** Make a closed job an ordinary failed one again. */
