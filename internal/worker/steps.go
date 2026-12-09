@@ -736,7 +736,7 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 
 	var vis *verify.VisualResult
 	if res.EmptySite {
-		job.VerificationNotes = "no website on the old server (empty directory listing); CP4 answers 403"
+		job.VerificationNotes = res.EmptySiteNote()
 	} else {
 		vis = w.verifyVisual(ctx, job, res, sourceIP, lg)
 	}

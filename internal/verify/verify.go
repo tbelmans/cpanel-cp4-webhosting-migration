@@ -39,8 +39,9 @@ type Result struct {
 	Pages         []PageResult
 	AssetsChecked int
 	BrokenAssets  []string // "url: target HTTP 404 (source 200)"
-	// EmptySite: the old server lists an empty document root and CP4, which
-	// lists no directories, answers 403. There is no site to compare.
+	// EmptySite: there is no site to compare. CP4, which lists no
+	// directories, answers 403 for the homepage, and the old server either
+	// lists an empty document root or answers 404.
 	EmptySite bool
 }
 
@@ -86,7 +87,7 @@ func Compare(ctx context.Context, o Options) (*Result, error) {
 	}
 	r.SourceStatus, r.TargetStatus = home.status, thome.status
 
-	if home.status == http.StatusOK && thome.status == http.StatusForbidden && EmptyListing(home.body) {
+	if thome.status == http.StatusForbidden && (home.status == http.StatusNotFound || home.status == http.StatusOK && EmptyListing(home.body)) {
 		r.EmptySite, r.Passed, r.Score = true, true, 1
 		r.Pages = []PageResult{{Path: "/", SourceStatus: home.status, TargetStatus: thome.status, Score: 1, Passed: true}}
 		return r, nil
@@ -191,10 +192,18 @@ func EmptyListing(body string) bool {
 	return title == "Index of /" && empty
 }
 
+// EmptySiteNote says why an EmptySite result has no site to compare.
+func (r *Result) EmptySiteNote() string {
+	if r.SourceStatus == http.StatusNotFound {
+		return "no website: the old server answers 404 for the homepage, CP4 answers 403 (it lists no directories)"
+	}
+	return "no website: the old server lists an empty document root, CP4 answers 403 (it lists no directories)"
+}
+
 // Summary is one line on what was compared, for the job log.
 func (r *Result) Summary() string {
 	if r.EmptySite {
-		return "no website: the old server lists an empty document root, CP4 answers 403 (it lists no directories); taken as a match"
+		return r.EmptySiteNote() + "; taken as a match"
 	}
 	compared, passed, skipped := 0, 0, 0
 	for _, p := range r.Pages {
