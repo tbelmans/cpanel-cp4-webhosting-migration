@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
-import type { CopyStatus, MailItemStatus, MailStatus, MovePhase } from "../types";
+import type { CopyStatus, MailAccount, MailItemStatus, MailStatus, MovePhase } from "../types";
+import { fmtShortDate } from "../format";
 import { useToast } from "./Toasts";
 
 /** Mail runs that are waiting or busy: the views poll fast while there are any. */
@@ -201,4 +202,53 @@ export function useHashFileWrite() {
     },
     onError: (e: Error) => toast("error", e.message),
   });
+}
+
+/** One status for an account's whole mail migration: the furthest stage it reached, or what went wrong. */
+export interface MailStage {
+  label: string;
+  color: ChipColor;
+  /** Sorts the accounts along the migration: problems first, then from not started to moved. */
+  order: number;
+}
+
+/** The status of an account's mail migration, from its mailboxes, copy and move. */
+export function mailStage(a: Pick<MailAccount, "mailStatus" | "copyStatus" | "phase" | "plannedAt" | "actionMailAt">): MailStage {
+  if (a.mailStatus === "MAIL_FAILED") return { label: "Mailboxes failed", color: "error", order: 0 };
+  if (a.copyStatus === "failed") return { label: "Copy failed", color: "error", order: 1 };
+  switch (a.phase) {
+    case "ROLLED_BACK":
+      return { label: "Back on cPanel", color: "warning", order: 2 };
+    case "WAITING_DNS": {
+      const days = daysWaiting(a.phase, a.actionMailAt);
+      return { label: days === null ? "Waiting for customer" : `Waiting for customer, ${days} d`, color: "warning", order: 3 };
+    }
+    case "WAITING":
+      return { label: "Move waits", color: "warning", order: 4 };
+    case "STOPPED":
+      return { label: "Move stopped", color: "default", order: 5 };
+    case "MOVED":
+      return { label: "Moved", color: "success", order: 14 };
+    case "CATCHING_UP":
+      return { label: "Switched, catching up", color: "info", order: 13 };
+    case "PLANNED":
+      return { label: a.plannedAt ? `Planned ${fmtShortDate(a.plannedAt)}` : "Planned", color: "info", order: 12 };
+  }
+  switch (a.copyStatus) {
+    case "queued":
+    case "copying":
+      return { label: "Copying…", color: "info", order: 10 };
+    case "copied":
+      return { label: "Copied", color: "success", order: 11 };
+    case "differs":
+      return { label: "Copied, counts differ", color: "warning", order: 11 };
+  }
+  switch (a.mailStatus) {
+    case "MAIL_PROVISIONED":
+      return { label: "Mailboxes created", color: "info", order: 9 };
+    case "MAIL_QUEUED":
+    case "MAIL_PROVISIONING":
+      return { label: "Creating mailboxes…", color: "info", order: 8 };
+  }
+  return { label: "Not started", color: "default", order: 6 };
 }

@@ -21,17 +21,16 @@ import TableCell from "@mui/material/TableCell";
 import TableContainer from "@mui/material/TableContainer";
 import TableHead from "@mui/material/TableHead";
 import TableRow from "@mui/material/TableRow";
+import TableSortLabel from "@mui/material/TableSortLabel";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import type { MailAccount } from "../types";
 import { fmtBytes, fmtDate, fmtShortDate } from "../format";
-import { StatusBadge } from "./StatusBadge";
 import {
   COPY_BUSY,
   COPY_STATUS,
   MAIL_BUSY,
-  MAIL_STATUS,
   useHashFiles,
   useHashFileWrite,
   useMailAccounts,
@@ -39,9 +38,9 @@ import {
   useMailProvision,
   useMailSSH,
   useMailSSHCheck,
-  PHASE,
   OVERDUE_DAYS,
   daysWaiting,
+  mailStage,
   useHashLoaded,
   useMailPlan,
 } from "./mailMigration";
@@ -66,30 +65,32 @@ function defaultMoveAt(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T09:00`;
 }
 
+/** The lines under an account's mail status: what each part of the migration did, where the status alone does not say it. */
+function stageDetails(a: MailAccount): { text: string; tone?: "error" | "warning" }[] {
+  const out: { text: string; tone?: "error" | "warning" }[] = [];
+  if (a.created > 0 || a.failed > 0) {
+    out.push({ text: `${a.created} mailbox${a.created === 1 ? "" : "es"} in CP4${a.failed ? `, ${a.failed} failed` : ""}`, tone: a.failed ? "error" : undefined });
+  }
+  if (a.copyStatus && a.phase) {
+    // The status shows the move; the copy is said here.
+    const cs = COPY_STATUS[a.copyStatus];
+    out.push({ text: cs.label, tone: cs.color === "error" || cs.color === "warning" ? cs.color : undefined });
+  }
+  if (a.phase === "WAITING_DNS") {
+    const days = daysWaiting(a.phase, a.actionMailAt);
+    out.push({
+      text: `${a.reminders} reminder${a.reminders === 1 ? "" : "s"}${days !== null && days >= OVERDUE_DAYS ? ": call them" : ""}`,
+      tone: days !== null && days >= OVERDUE_DAYS ? "error" : undefined,
+    });
+  }
+  if (a.plannedAt && a.phase === "WAITING") out.push({ text: `Planned for ${fmtShortDate(a.plannedAt)}` });
+  return out;
+}
+
 /** The account's mailboxes can be created (again): part 1. */
 const canCreate = (a: MailAccount) => a.hasOrg && !MAIL_BUSY.includes(a.mailStatus);
 /** The account has mailboxes in CP4 to copy mail into: parts 2 and 3. */
 const canCopy = (a: MailAccount) => a.created > 0 && !COPY_BUSY.includes(a.copyStatus);
-
-/** The website's side of an account, in a few words. Only shown: the mail section does not lead to webhosting. */
-function WebsiteCell({ a }: { a: MailAccount }) {
-  if (a.removedReason) {
-    return (
-      <Tooltip title={`Off the website list: ${a.removedReason}`}>
-        <Typography variant="body2" color="text.secondary">
-          Off the website list
-        </Typography>
-      </Tooltip>
-    );
-  }
-  return (
-    <Tooltip title="Where the website migration of this account is">
-      <span>
-        <StatusBadge status={a.jobStatus} />
-      </span>
-    </Tooltip>
-  );
-}
 
 /**
  * Can this cPanel server log in on the CP4 mail servers its accounts'
@@ -217,6 +218,8 @@ export function MailAccounts({ server }: { server: string }) {
   const [search, setSearch] = useState("");
   const [todoOnly, setTodoOnly] = useState(false);
   const [waitingOnly, setWaitingOnly] = useState(false);
+  /** Sort by mail status: problems first ("asc") or moved first ("desc"); null keeps the server's order. */
+  const [byStage, setByStage] = useState<"asc" | "desc" | null>(null);
 
   const all = accounts.data?.accounts ?? [];
   const waiting = all.filter((a) => a.phase === "WAITING_DNS");
@@ -224,13 +227,18 @@ export function MailAccounts({ server }: { server: string }) {
   const alerting = all.filter((a) => a.alert);
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return (accounts.data?.accounts ?? []).filter(
+    const out = (accounts.data?.accounts ?? []).filter(
       (a) =>
         (!todoOnly || a.mailStatus !== "MAIL_PROVISIONED") &&
         (!waitingOnly || a.phase === "WAITING_DNS" || !!a.alert) &&
         (!q || a.domain.toLowerCase().includes(q) || a.cpanelUser.toLowerCase().includes(q) || a.mailDomains.some((d) => d.includes(q))),
     );
-  }, [accounts.data, search, todoOnly, waitingOnly]);
+    if (byStage) {
+      const dir = byStage === "asc" ? 1 : -1;
+      out.sort((a, b) => dir * (mailStage(a).order - mailStage(b).order) || a.domain.localeCompare(b.domain));
+    }
+    return out;
+  }, [accounts.data, search, todoOnly, waitingOnly, byStage]);
   const tickable = rows.filter((a) => !blocked(a));
   const chosen = tickable.filter((a) => picked.has(a.jobId));
   const allTicked = tickable.length > 0 && chosen.length === tickable.length;
@@ -317,18 +325,28 @@ export function MailAccounts({ server }: { server: string }) {
                 />
               </TableCell>
               <TableCell>Account</TableCell>
-              <TableCell>Website</TableCell>
+              <TableCell sortDirection={byStage ?? false}>
+                <Tooltip title="Sort: problems first, then moved first, then as listed">
+                  <TableSortLabel
+                    active={byStage !== null}
+                    direction={byStage ?? "asc"}
+                    onClick={() => setByStage((s) => (s === null ? "asc" : s === "asc" ? "desc" : null))}
+                  >
+                    Mail status
+                  </TableSortLabel>
+                </Tooltip>
+              </TableCell>
               <TableCell>Mail domains</TableCell>
               <TableCell align="right">Mailboxes</TableCell>
               <TableCell align="right">In use</TableCell>
-              <TableCell>Mail migration</TableCell>
+              <TableCell>Details</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
             {rows.map((a) => {
               const why = blocked(a);
-              const st = MAIL_STATUS[a.mailStatus];
-              const cs = COPY_STATUS[a.copyStatus];
+              const stage = mailStage(a);
+              const details = stageDetails(a);
               return (
                 <TableRow key={a.jobId} hover onClick={() => setOpen(a.jobId)} sx={{ cursor: "pointer" }} selected={picked.has(a.jobId) && !why}>
                   <TableCell padding="checkbox" onClick={(e) => e.stopPropagation()}>
@@ -352,7 +370,15 @@ export function MailAccounts({ server }: { server: string }) {
                     </Typography>
                   </TableCell>
                   <TableCell>
-                    <WebsiteCell a={a} />
+                    <Tooltip title={a.mailError || a.copyError || a.phaseNote || (a.updatedAt ? `Last change ${fmtDate(a.updatedAt)}` : "")}>
+                      <Chip
+                        size="small"
+                        color={stage.color}
+                        variant={stage.color === "default" ? "outlined" : "filled"}
+                        label={stage.label}
+                        sx={{ whiteSpace: "nowrap" }}
+                      />
+                    </Tooltip>
                   </TableCell>
                   <TableCell sx={{ fontSize: 13, overflowWrap: "anywhere", maxWidth: 260 }}>{a.mailDomains.join(", ")}</TableCell>
                   <TableCell align="right" sx={num}>
@@ -361,44 +387,15 @@ export function MailAccounts({ server }: { server: string }) {
                   <TableCell align="right" sx={{ ...num, whiteSpace: "nowrap" }}>
                     {fmtBytes(a.usedBytes)}
                   </TableCell>
-                  <TableCell>
-                    <Tooltip title={a.mailError || (a.updatedAt ? `Last change ${fmtDate(a.updatedAt)}` : "")}>
-                      <Chip size="small" color={st.color} variant={st.color === "default" ? "outlined" : "filled"} label={st.label} />
-                    </Tooltip>
-                    {(a.created > 0 || a.failed > 0) && (
-                      <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.25 }}>
-                        {a.created} mailbox{a.created === 1 ? "" : "es"} created{a.failed ? `, ${a.failed} failed` : ""}
-                      </Typography>
-                    )}
-                    {a.copyStatus && (
-                      <Tooltip title={a.copyError}>
-                        <Chip size="small" sx={{ mt: 0.75 }} color={cs.color} variant={cs.color === "default" ? "outlined" : "filled"} label={cs.label} />
-                      </Tooltip>
-                    )}
-                    {a.phase && (
-                      <Tooltip title={a.phaseNote}>
-                        <Box sx={{ mt: 0.75 }}>
-                          <Chip size="small" color={PHASE[a.phase].color} label={PHASE[a.phase].label} />
-                          {a.plannedAt && ["PLANNED", "WAITING"].includes(a.phase) && (
-                            <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
-                              {fmtDate(a.plannedAt)}
-                            </Typography>
-                          )}
-                          {(() => {
-                            const days = daysWaiting(a.phase, a.actionMailAt);
-                            if (days === null) return null;
-                            return (
-                              <Typography variant="caption" sx={{ display: "block", color: days >= OVERDUE_DAYS ? "error.main" : "text.secondary", fontWeight: days >= OVERDUE_DAYS ? 600 : 400 }}>
-                                {days} day{days === 1 ? "" : "s"} waiting, {a.reminders} reminder{a.reminders === 1 ? "" : "s"}
-                              </Typography>
-                            );
-                          })()}
-                        </Box>
-                      </Tooltip>
-                    )}
+                  <TableCell sx={{ fontSize: 12.5, color: "text.secondary" }}>
+                    {details.map((d) => (
+                      <Box key={d.text} sx={{ color: d.tone ? `${d.tone}.main` : undefined, fontWeight: d.tone === "error" ? 600 : 400 }}>
+                        {d.text}
+                      </Box>
+                    ))}
                     {a.alert && (
                       <Tooltip title={<Box sx={{ whiteSpace: "pre-line" }}>{a.alert}</Box>}>
-                        <Chip size="small" color="error" variant="outlined" label="Needs a look" sx={{ mt: 0.75 }} />
+                        <Chip size="small" color="error" variant="outlined" label="Needs a look" sx={{ mt: 0.5 }} />
                       </Tooltip>
                     )}
                   </TableCell>
