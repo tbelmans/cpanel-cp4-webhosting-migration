@@ -43,9 +43,23 @@ func (w *Worker) MigratedMail(job *store.Job, to, lang string) (mail.Message, st
 	m, err := mail.Migrated{
 		To: to, ClientName: job.ClientName, Domain: job.Domain,
 		PanelURL: w.cfg.Migration.CustomerPanelURL, Language: lang,
-		MailMove: w.MailMoveOf(job.ID, job.Domain),
+		MailMove: w.MailMoveOf(job.ID, job.Domain), MailClientHosts: w.mailClientHosts(job),
 	}.Render()
 	return m, to, lang, err
+}
+
+// mailClientHosts are the domains whose MX the DNS step pointed at
+// mail.<domain>, except those whose mail moved to CP4 since.
+func (w *Worker) mailClientHosts(job *store.Job) []mail.MailClientHost {
+	var out []mail.MailClientHost
+	for _, h := range job.Target.Report.MailClientHosts {
+		d := strings.TrimPrefix(h, "mail.")
+		if d == h || w.mailSwitched(job.ID, d) {
+			continue
+		}
+		out = append(out, mail.MailClientHost{Domain: d, Host: h})
+	}
+	return out
 }
 
 // SendMigratedMail mails the customer that the migration is finished and

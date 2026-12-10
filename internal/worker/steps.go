@@ -626,11 +626,13 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		}
 	}
 
-	// cPanel leftovers: php_value lines, PHP handlers, /home paths; the
-	// account's PHP settings; memory limit and extensions; cron jobs.
+	// cPanel leftovers: php_value lines, PHP handlers, /home paths (files and
+	// WordPress databases); the account's PHP settings; memory limit and
+	// extensions; cron jobs.
 	if err := w.fixSiteFiles(ctx, job, dst, lg); err != nil {
 		return err
 	}
+	w.fixDBHomePaths(ctx, job, dst, lg)
 	if err := w.fixIndexOrder(ctx, job, dst, lg); err != nil {
 		return err
 	}
@@ -1490,8 +1492,12 @@ func (w *Worker) cutoverDomain(ctx context.Context, job *store.Job, domain strin
 		// Its mail moved to CP4 already: the mail move owns those records.
 		lg.Info("mail of %s already moved to CP4: its mail records are left as they are", full)
 	case oldIP != "":
-		if err := w.applyRecordChanges(ctx, zone.ID, keepMail(records, full, sub, oldIP, moving, ttl), lg); err != nil {
+		changes := keepMail(records, full, sub, oldIP, moving, ttl)
+		if err := w.applyRecordChanges(ctx, zone.ID, changes, lg); err != nil {
 			return err
+		}
+		if noteMailClientHosts(&job.Target.Report, changes) {
+			_ = w.st.Save(job)
 		}
 		if records, err = w.cp4.Records(ctx, zone.ID); err != nil {
 			return err

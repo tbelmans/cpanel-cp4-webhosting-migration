@@ -237,6 +237,7 @@ export interface AccountReport {
   homeSizeMb: number;
   followUps: string[] | null;
   dnsSwitched: string[] | null;
+  mailClientHosts?: string[];
   /** Names that point at CP4 but have no certificate yet: tried again every 30 minutes for a week; the "migration finished" mail waits for them. */
   noHttps?: string[];
   httpsTriedAt?: string;

@@ -179,6 +179,7 @@ var dnsChangeTmpl = template.Must(template.New("dns-change").Parse(`
               </tr>
             </table>
 
+            {{ .MailClient }}
             <p style="margin:0 0 24px">{{ .After }}</p>
 
             {{ if .PreviewURL }}
@@ -220,6 +221,7 @@ func (m DNSChange) Render() (Message, error) {
 	// the mail or contradict its own move.
 	lang := LanguageFor(m.Language)
 	noteMail := c.NoteMail
+	var clientHosts []MailClientHost
 	switch {
 	case m.MailMove.Moved || m.MailMove.Waiting:
 		noteMail = mailMoveLine(lang, m.MailMove, c.NoteMailMoved, c.NoteMailWaiting, "")
@@ -228,6 +230,7 @@ func (m DNSChange) Render() (Message, error) {
 		for _, r := range m.KeepMail {
 			records = append(records, dnsRecord{r.Type, r.Name, r.Value})
 		}
+		clientHosts = mailClientHosts(m.KeepMail)
 	}
 	if p := mailMoveLine(lang, MailMoveState{Planned: m.MailMove.Planned}, "", "", c.NoteMailPlanned); p != "" && !m.MailMove.Moved && !m.MailMove.Waiting {
 		noteMail += " " + p
@@ -243,7 +246,12 @@ func (m DNSChange) Render() (Message, error) {
 	if preview != "" && !strings.HasPrefix(preview, "http://") && !strings.HasPrefix(preview, "https://") {
 		preview = "https://" + preview
 	}
+	clientHTML, clientText, err := mailClientNotice(lang, clientHosts, true)
+	if err != nil {
+		return Message{}, err
+	}
 	data := map[string]any{
+		"MailClient": clientHTML,
 		"Heading":    fmt.Sprintf(c.Heading, m.Domain),
 		"Greeting":   greeting,
 		"Moved":      moved,
@@ -275,7 +283,11 @@ func (m DNSChange) Render() (Message, error) {
 	for _, r := range records {
 		fmt.Fprintf(&t, "  %-5s %-28s %s\n", r.Type, r.Name, r.Value)
 	}
-	fmt.Fprintf(&t, "\n- %s\n- %s\n- %s\n\n%s\n", data["NoteAAAA"], data["NoteCNAME"], noteMail, c.After)
+	fmt.Fprintf(&t, "\n- %s\n- %s\n- %s\n\n", data["NoteAAAA"], data["NoteCNAME"], noteMail)
+	if clientText != "" {
+		fmt.Fprintf(&t, "%s\n\n", clientText)
+	}
+	fmt.Fprintf(&t, "%s\n", c.After)
 	if preview != "" {
 		fmt.Fprintf(&t, "\n%s: %s\n", c.Preview, preview)
 	}

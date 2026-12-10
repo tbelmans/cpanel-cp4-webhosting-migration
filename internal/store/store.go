@@ -179,6 +179,10 @@ type Report struct {
 	HomeSizeMB  int          `json:"homeSizeMb"`
 	FollowUps   []string     `json:"followUps"`   // not migrated: needs a person
 	DNSSwitched []string     `json:"dnsSwitched"` // domains pointed at CP4 by the DNS step
+	// MailClientHosts are the mail.<domain> names the DNS step pointed an
+	// MX at, because it was the domain itself (mail stays on cPanel): mail
+	// apps set up with the domain must change to them ("migrated" mail).
+	MailClientHosts []string `json:"mailClientHosts,omitempty"`
 	// NoHTTPS are host names that point at CP4 but have no certificate yet
 	// (the request or its issue failed); the DNS watch tries again
 	// (HTTPSTriedAt is the last try, HTTPSSince the first failure) and the

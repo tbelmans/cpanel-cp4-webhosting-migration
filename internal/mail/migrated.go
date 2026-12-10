@@ -18,6 +18,10 @@ type Migrated struct {
 	// MailMove is where the domain's own mail move is: the mail line says
 	// so instead of "nothing changed for your email".
 	MailMove MailMoveState
+	// MailClientHosts are the domains whose MX the website move pointed at
+	// mail.<domain>: the mail asks to change mail apps set up with the
+	// domain itself (not once the mail moved to CP4).
+	MailClientHosts []MailClientHost
 }
 
 type migratedCopy struct {
@@ -26,6 +30,7 @@ type migratedCopy struct {
 	Greeting                            string // %s = name; GreetingNone without one
 	GreetingNone                        string
 	Done                                string
+	DoneAct                             string // Done without "nothing to do"
 	Mail                                string
 	MailMoved, MailWaiting, MailPlanned string
 	Panel                               string
@@ -41,6 +46,7 @@ var migratedLanguages = map[string]migratedCopy{
 		Greeting:     "Beste %s,",
 		GreetingNone: "Beste klant,",
 		Done:         "De verhuis van je website %s naar het nieuwe hostingplatform van Xenius is afgerond. Je website draait nu op de nieuwe server en je domeinnaam wijst ernaar. Je hoeft zelf niets te doen.",
+		DoneAct:      "De verhuis van je website %s naar het nieuwe hostingplatform van Xenius is afgerond. Je website draait nu op de nieuwe server en je domeinnaam wijst ernaar.",
 		Mail:         "Aan je e-mail is niets veranderd: je mailboxen en instellingen blijven zoals ze waren.",
 		MailMoved:    "Je e-mail staat al op het nieuwe mailplatform; daarover kreeg je eerder een aparte mail.",
 		MailWaiting:  "Je e-mail verhuist apart: daarvoor stuurden we je op %s de records om aan te passen.",
@@ -56,6 +62,7 @@ var migratedLanguages = map[string]migratedCopy{
 		Greeting:     "Bonjour %s,",
 		GreetingNone: "Bonjour,",
 		Done:         "Le déménagement de votre site %s vers la nouvelle plateforme d'hébergement de Xenius est terminé. Votre site tourne maintenant sur le nouveau serveur et votre nom de domaine pointe vers celui-ci. Vous n'avez rien à faire.",
+		DoneAct:      "Le déménagement de votre site %s vers la nouvelle plateforme d'hébergement de Xenius est terminé. Votre site tourne maintenant sur le nouveau serveur et votre nom de domaine pointe vers celui-ci.",
 		Mail:         "Rien ne change pour vos e-mails : vos boîtes et vos réglages restent tels qu'ils étaient.",
 		MailMoved:    "Votre messagerie est déjà sur la nouvelle plateforme ; vous avez reçu un e-mail séparé à ce sujet.",
 		MailWaiting:  "Votre messagerie déménage séparément : nous vous avons envoyé le %s les enregistrements à modifier pour cela.",
@@ -71,6 +78,7 @@ var migratedLanguages = map[string]migratedCopy{
 		Greeting:     "Dear %s,",
 		GreetingNone: "Dear customer,",
 		Done:         "The move of your website %s to Xenius' new hosting platform is finished. Your website now runs on the new server and your domain points to it. There is nothing you need to do.",
+		DoneAct:      "The move of your website %s to Xenius' new hosting platform is finished. Your website now runs on the new server and your domain points to it.",
 		Mail:         "Nothing has changed for your email: your mailboxes and settings are as they were.",
 		MailMoved:    "Your email is already on the new mail platform; you got a separate mail about that earlier.",
 		MailWaiting:  "Your email moves separately: on %s we sent you the records to change for it.",
@@ -87,7 +95,8 @@ var migratedTmpl = template.Must(template.New("migrated").Parse(`
 
             <p style="margin:0 0 14px">{{ .Greeting }}</p>
             <p style="margin:0 0 14px">{{ .Done }}</p>
-            <p style="margin:0 0 14px">{{ .Mail }}</p>
+            {{ .MailClient }}
+            {{ if .Mail }}<p style="margin:0 0 14px">{{ .Mail }}</p>{{ end }}
             <p style="margin:0 0 24px">{{ .Check }}</p>
 
             {{ if .PanelURL }}
@@ -122,8 +131,25 @@ func (m Migrated) Render() (Message, error) {
 	if l := mailMoveLine(LanguageFor(m.Language), m.MailMove, c.MailMoved, c.MailWaiting, c.MailPlanned); l != "" {
 		mailLine = l
 	}
+	// The MX now leads to mail.<domain>: mail apps set up with the domain
+	// itself must change, unless the mail already moved to CP4.
+	var clients []MailClientHost
+	if !m.MailMove.Moved {
+		clients = m.MailClientHosts
+	}
+	clientHTML, clientText, err := mailClientNotice(m.Language, clients, false)
+	if err != nil {
+		return Message{}, err
+	}
+	if clientText != "" {
+		done = fmt.Sprintf(c.DoneAct, m.Domain)
+		if mailLine == c.Mail {
+			mailLine = ""
+		}
+	}
 	data := map[string]any{
-		"Heading": heading, "Greeting": greeting, "Done": done, "Mail": mailLine, "Check": c.Check,
+		"MailClient": clientHTML,
+		"Heading":    heading, "Greeting": greeting, "Done": done, "Mail": mailLine, "Check": c.Check,
 		"Panel": c.Panel, "PanelURL": panel, "Button": c.Button, "Signoff": c.Signoff,
 	}
 	var body bytes.Buffer
@@ -135,7 +161,14 @@ func (m Migrated) Render() (Message, error) {
 		return Message{}, err
 	}
 	var t strings.Builder
-	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n%s\n\n%s\n", heading, greeting, done, mailLine, c.Check)
+	fmt.Fprintf(&t, "%s\n\n%s\n\n%s\n\n", heading, greeting, done)
+	if clientText != "" {
+		fmt.Fprintf(&t, "%s\n\n", clientText)
+	}
+	if mailLine != "" {
+		fmt.Fprintf(&t, "%s\n\n", mailLine)
+	}
+	fmt.Fprintf(&t, "%s\n", c.Check)
 	if panel != "" {
 		fmt.Fprintf(&t, "\n%s\n%s: %s\n", c.Panel, c.Button, panel)
 	}

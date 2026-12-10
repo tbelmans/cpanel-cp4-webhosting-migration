@@ -37,6 +37,9 @@ func main() {
 	cfgPath := flag.String("config", "config.json", "path to the JSON config file")
 	dbSection := flag.String("db", "db", "database section of the config: db or staging (dbstaging)")
 	cp4Section := flag.String("cp4", "cp4", "CP4 section of the config: cp4 or staging (cp4staging)")
+	hostsFile := flag.String("hosts", "", "mail-client-notice: file of <job id> TAB <domain>[,<domain>…]")
+	send := flag.Bool("send", false, "mail-client-notice: send and record (default: only show the mails)")
+	demo := flag.String("demo", "", "mail-client-notice: send the first notice to this address instead, record nothing")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
 		fmt.Fprint(out, `usage: cpmigrate [flags] <command>
@@ -49,6 +52,9 @@ Commands:
   audit      discover, then a read-only audit of every account, then a summary
              (always a dry run: nothing is created on CP4, no DNS is changed)
   status     number of accounts per status
+  mail-client-notice
+             one-off: tell customers whose MX the website move pointed at
+             mail.<domain> to use it in their mail apps (-hosts, -send)
   help       this text
 
 Dry run and Auto DNS are switched in the dashboard; that setting wins over
@@ -74,7 +80,7 @@ Examples:
 		os.Exit(2)
 	}
 	switch flag.Arg(0) {
-	case "serve", "discover", "audit", "status":
+	case "serve", "discover", "audit", "status", "mail-client-notice":
 	default:
 		fmt.Fprintf(os.Stderr, "cpmigrate: unknown command %q\n\n", flag.Arg(0))
 		flag.Usage()
@@ -124,6 +130,13 @@ Examples:
 		audit(ctx, cfg, db, st, client)
 	case "status":
 		printStatus(st)
+	case "mail-client-notice":
+		if *hostsFile == "" {
+			log.Fatal("mail-client-notice needs -hosts")
+		}
+		if err := mailClientNotice(cfg, st, *hostsFile, *send, *demo); err != nil {
+			log.Fatal(err)
+		}
 	default:
 		flag.Usage()
 		os.Exit(2)

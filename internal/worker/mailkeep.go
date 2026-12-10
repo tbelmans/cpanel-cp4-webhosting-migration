@@ -82,6 +82,24 @@ func (w *Worker) mailSwitched(jobID int, domain string) bool {
 	return false
 }
 
+// noteMailClientHosts records the mail.<domain> names keepMail pointed an
+// MX at: mail apps set up with the domain itself must use them now. It
+// reports whether the report changed.
+func noteMailClientHosts(r *store.Report, changes []recordChange) bool {
+	changed := false
+	for _, c := range changes {
+		if c.New == nil || c.New.Type != "MX" {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(c.New.Content, "."))
+		if !slices.Contains(r.MailClientHosts, host) {
+			r.MailClientHosts = append(r.MailClientHosts, host)
+			changed = true
+		}
+	}
+	return changed
+}
+
 // keepMailAfterUndo runs keepMail on a domain whose mail switch was undone
 // when its website already moved to CP4: the records put back may send
 // mail through the domain itself ("MX example.be."), which now leads to

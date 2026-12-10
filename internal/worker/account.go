@@ -276,7 +276,9 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 	r.PHPSettings = nil
 	home := remote.Quote(t.TargetHome)
 	// Only files that mention something to change; logs and caches skipped.
-	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php --include=settings.dat.php `+
+	// bootstrap.php and wordfence-waf.php: the firewalls of Jetpack and
+	// Wordfence load their code by absolute path.
+	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php --include=settings.dat.php --include=bootstrap.php --include=wordfence-waf.php `+
 		`--exclude-dir=logs --exclude-dir=sessions --exclude-dir=varnish --exclude-dir=node_modules --exclude-dir=.git `+
 		`-e 'php_(admin_)?(value|flag)' -e 'x-httpd-' -e 'lsphp' -e %s . 2>/dev/null | head -2000 || true`, home, remote.Quote(t.SourceHome))
 	out, err := dst.Run(ctx, find)
@@ -371,6 +373,101 @@ func writeKeepingOriginal(ctx context.Context, h remote.Host, p, content string)
 	cmd := fmt.Sprintf("test -f %[1]s.pre-migration || cp -p %[1]s %[1]s.pre-migration; cat > %[1]s.tmp && mv %[1]s.tmp %[1]s", remote.Quote(p))
 	_, err := h.RunInput(ctx, cmd, strings.NewReader(content))
 	return err
+}
+
+// fixDBHomePaths replaces the cPanel home with the CP4 one in every
+// WordPress database of the account. WordPress and its plugins keep
+// absolute paths in options (upload_path, a PDF invoice template folder,
+// cache configs); left at /home/<user> the theme cannot write its CSS and
+// uploads fail. wp-cli keeps serialized values intact. It runs once the
+// databases are imported and wp-config.php names them; again it finds
+// nothing, so a retry changes nothing. A failure is only a warning.
+func (w *Worker) fixDBHomePaths(ctx context.Context, job *store.Job, dst remote.Host, lg *jobLog) {
+	t := &job.Target
+	if len(t.Databases) == 0 {
+		return
+	}
+	configs, err := w.siteConfigs(ctx, job, dst)
+	if err != nil {
+		lg.Warn("home paths in the database: find wp-config.php: %v", err)
+		return
+	}
+	for _, p := range configs {
+		if path.Base(p) != "wp-config.php" {
+			continue
+		}
+		cmd := wpHomePathsCommand(path.Dir(p), t.SourceHome, t.TargetHome)
+		if cmd == "" {
+			return
+		}
+		rel := strings.TrimPrefix(p, t.TargetHome+"/")
+		out, err := dst.Run(ctx, cmd)
+		if err != nil {
+			lg.Warn("%s: home paths in the database not replaced: %v", rel, err)
+			continue
+		}
+		if n := wpCount(out); n > 0 {
+			lg.Info("%s: %d home path(s) in the database", rel, n)
+		}
+		// An upload_path from a move before cPanel (/home/cust1234/…,
+		// /var/www/vhosts/…) is no home of this account.
+		out, err = dst.Run(ctx, wpUploadPathCommand(path.Dir(p)))
+		if err != nil {
+			lg.Warn("%s: upload_path not checked: %v", rel, err)
+			continue
+		}
+		switch out = strings.TrimSpace(out); {
+		case strings.HasPrefix(out, "set "):
+			lg.Info("%s: upload_path %s does not exist here; set to the site's wp-content/uploads", rel, strings.TrimPrefix(out, "set "))
+		case strings.HasPrefix(out, "missing "):
+			lg.Warn("%s: upload_path %s does not exist here and the site has no wp-content/uploads; uploads and generated CSS will fail", rel, strings.TrimPrefix(out, "missing "))
+		}
+	}
+}
+
+// wpUploadPathCommand points WordPress's upload_path at the site's own
+// wp-content/uploads when it names an absolute folder that does not exist
+// on this server. When it ends in wp-content/uploads, the folder before
+// that is the site's old one, which other options name too (a PDF
+// template, a cache config): that folder is replaced by this one in the
+// whole database first, if it is at least two levels deep. It prints
+// "set <old>" or "missing <old>", or nothing when upload_path is empty,
+// relative or an existing folder.
+func wpUploadPathCommand(dir string) string {
+	wp := "wp --skip-plugins --skip-themes "
+	return fmt.Sprintf("cd %s && command -v wp >/dev/null || exit 0; "+
+		"u=$(%soption get upload_path 2>/dev/null) || exit 0; "+
+		`case "$u" in /*) ;; *) exit 0;; esac; `+
+		`[ -d "$u" ] && exit 0; `+
+		`[ -d wp-content/uploads ] || { echo "missing $u"; exit 0; }; `+
+		`case "$u" in */wp-content/uploads) o="${u%%wp-content/uploads}"; case "$o" in /*/*/) `+
+		`%ssearch-replace "$o" "$PWD/" --all-tables-with-prefix --precise --skip-columns=guid --format=count >/dev/null;; esac;; esac; `+
+		`%soption update upload_path "$PWD/wp-content/uploads" >/dev/null && echo "set $u"`,
+		remote.Quote(dir), wp, wp, wp)
+}
+
+// wpHomePathsCommand is the wp-cli search-replace of oldHome/ by newHome/
+// in the tables of the WordPress install in dir. Only whole folders ("/"
+// after the home), never guid (post identifiers), plugins and themes not
+// loaded. Empty when there is nothing to replace.
+func wpHomePathsCommand(dir, oldHome, newHome string) string {
+	oldHome, newHome = strings.TrimSuffix(oldHome, "/"), strings.TrimSuffix(newHome, "/")
+	if oldHome == "" || newHome == "" || oldHome == newHome {
+		return ""
+	}
+	return fmt.Sprintf("cd %s && command -v wp >/dev/null || exit 0; "+
+		"wp search-replace %s %s --all-tables-with-prefix --precise --skip-columns=guid --skip-plugins --skip-themes --report-changed-only --format=count",
+		remote.Quote(dir), remote.Quote(oldHome+"/"), remote.Quote(newHome+"/"))
+}
+
+// wpCount reads the number wp search-replace --format=count prints last.
+func wpCount(out string) int {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	n, err := strconv.Atoi(strings.TrimSpace(lines[len(lines)-1]))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // fixIndexOrder gives a site folder that holds both index.php and
