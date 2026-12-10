@@ -223,6 +223,9 @@ func cmsBuilderKey(key string) *regexp.Regexp {
 // same name elsewhere in the file are left alone. Only done when the file
 // is such a PHP data file.
 func CMSBuilder(content string, c Creds) (string, int) {
+	if loc := reCMSBuilderINI.FindStringSubmatchIndex(content); loc != nil && strings.Contains(content, "This is not a program file") {
+		return cmsBuilderINI(content, loc, c)
+	}
 	if !strings.Contains(content, "This is a PHP data file") {
 		return content, 0
 	}
@@ -238,6 +241,41 @@ func CMSBuilder(content string, c Creds) (string, int) {
 		block = re.ReplaceAllStringFunc(block, func(m string) string {
 			n++
 			return re.FindStringSubmatch(m)[1] + phpString(k.val)
+		})
+	}
+	return content[:loc[4]] + block + content[loc[5]:], n
+}
+
+// Older CMS Builder versions (2.0x) keep settings.dat.php as an INI file
+// behind a "die('This is not a program file.')" line: a [mysql] section
+// with key = "value" lines.
+var (
+	reCMSBuilderINI = regexp.MustCompile(`(?s)(\n\[mysql\][ \t]*\r?\n)(.*?)(\n\[|\z)`)
+	reINIDatabase   = regexp.MustCompile(`(?m)^\s*database\s*=\s*"?([^"\r\n]*?)"?\s*$`)
+)
+
+func iniKey(key string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^(\s*` + key + `\s*=\s*)("[^"\r\n]*"|[^\r\n]*?)(\s*)$`)
+}
+
+// cmsBuilderINI sets hostname, database, username and password in the
+// [mysql] section of an INI settings.dat.php (loc: reCMSBuilderINI's
+// match). A value with a double quote or a line break cannot be written in
+// such a file: then nothing changes.
+func cmsBuilderINI(content string, loc []int, c Creds) (string, int) {
+	vals := []struct{ key, val string }{{"hostname", c.Host}, {"database", c.Name}, {"username", c.User}, {"password", c.Pass}}
+	for _, k := range vals {
+		if strings.ContainsAny(k.val, "\"\r\n") {
+			return content, 0
+		}
+	}
+	block, n := content[loc[4]:loc[5]], 0
+	for _, k := range vals {
+		re := iniKey(k.key)
+		block = re.ReplaceAllStringFunc(block, func(m string) string {
+			n++
+			s := re.FindStringSubmatch(m)
+			return s[1] + `"` + k.val + `"` + s[3]
 		})
 	}
 	return content[:loc[4]] + block + content[loc[5]:], n
@@ -267,6 +305,12 @@ func ConfiguredDBName(path, content string) string {
 			return m[1]
 		}
 	case "data/settings.dat.php":
+		if b := reCMSBuilderINI.FindStringSubmatch(content); b != nil && strings.Contains(content, "This is not a program file") {
+			if m := reINIDatabase.FindStringSubmatch(b[2]); m != nil {
+				return m[1]
+			}
+			return ""
+		}
 		if b := reCMSBuilderMySQL.FindStringSubmatch(content); b != nil {
 			if m := regexp.MustCompile(`'database'\s*=>\s*['"]([^'"]+)['"]`).FindStringSubmatch(b[2]); m != nil {
 				return m[1]

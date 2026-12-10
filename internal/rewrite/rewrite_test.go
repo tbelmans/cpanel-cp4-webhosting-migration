@@ -179,3 +179,18 @@ return array (
 		t.Errorf("unrelated file changed (%d)", n)
 	}
 }
+
+func TestCMSBuilderINI(t *testing.T) {
+	in := ";<?php die('This is not a program file.'); exit; ?>\n\nadminEmail = \"info@example.be\"\n\n[mysql]\nhostname = \"localhost\"\ndatabase = \"metalpro_cms\"\nusername = \"metalpro_kovali\"\npassword = \"old\"\ntablePrefix = \"cms_\"\n\n[wysiwyg]\nusername = \"keep\"\n"
+	if got := ConfiguredDBName("data/settings.dat.php", in); got != "metalpro_cms" {
+		t.Fatalf("ConfiguredDBName = %q", got)
+	}
+	out, n := CMSBuilder(in, Creds{Name: "db37055", User: "db37055", Pass: "n3w-Pass", Host: "172.20.171.7"})
+	want := ";<?php die('This is not a program file.'); exit; ?>\n\nadminEmail = \"info@example.be\"\n\n[mysql]\nhostname = \"172.20.171.7\"\ndatabase = \"db37055\"\nusername = \"db37055\"\npassword = \"n3w-Pass\"\ntablePrefix = \"cms_\"\n\n[wysiwyg]\nusername = \"keep\"\n"
+	if n != 4 || out != want {
+		t.Errorf("got %d\n%s", n, out)
+	}
+	if _, n := CMSBuilder(in, Creds{Name: "d", User: "u", Pass: `a"b`, Host: "h"}); n != 0 {
+		t.Error("a password with a double quote was written")
+	}
+}

@@ -189,6 +189,15 @@ func DumpCommand(db string) string {
 		" | sed -E 's/DEFINER=`[^`]+`@`[^`]+`//g'"
 }
 
+// DumpCommandInnoDB is DumpCommand with the MyISAM tables created as
+// InnoDB: MySQL 8.4 on CP4 refuses a MyISAM index past 1000 bytes (a full
+// index on a utf8mb4 varchar(255): ERROR 1071) that the cPanel server
+// took, and InnoDB allows 3072. Only the end of a CREATE TABLE starts a
+// line with ") ENGINE=", so data is left alone.
+func DumpCommandInnoDB(db string) string {
+	return DumpCommand(db) + " | sed -E 's/^\\) ENGINE=MyISAM/) ENGINE=InnoDB/'"
+}
+
 var selectorVersion = regexp.MustCompile(`^\d+\.\d+$`)
 
 // ParseSelectorCurrent reads `selectorctl --user-current` ("8.4\t8.4.27\t

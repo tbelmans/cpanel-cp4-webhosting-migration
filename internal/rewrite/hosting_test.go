@@ -92,3 +92,39 @@ func TestIndexOrder(t *testing.T) {
 		t.Errorf("empty file: %q", out)
 	}
 }
+
+func TestHTTPSBehindProxy(t *testing.T) {
+	xfp := "RewriteCond %{HTTP:X-Forwarded-Proto} !https"
+	cases := []struct {
+		name, in, want string
+		n              int
+	}{
+		{"HTTPS !on", "RewriteEngine On\nRewriteCond %{HTTPS} !on\nRewriteRule (.*) https://%{HTTP_HOST}%{REQUEST_URI}",
+			"RewriteEngine On\nRewriteCond %{HTTPS} !on\n" + xfp + "\nRewriteRule (.*) https://%{HTTP_HOST}%{REQUEST_URI}", 1},
+		{"HTTPS off with flag, indented", "  RewriteCond %{HTTPS} off [NC]\n  RewriteRule ^ https://x/ [R=301,L]",
+			"  RewriteCond %{HTTPS} off [NC]\n  " + xfp + "\n  RewriteRule ^ https://x/ [R=301,L]", 1},
+		{"SERVER_PORT 80", "RewriteCond %{SERVER_PORT} 80\nRewriteRule ^ https://x/", "RewriteCond %{SERVER_PORT} 80\n" + xfp + "\nRewriteRule ^ https://x/", 1},
+		{"already there", "RewriteCond %{HTTPS} off\n" + xfp + "\nRewriteRule ^ https://x/", "RewriteCond %{HTTPS} off\n" + xfp + "\nRewriteRule ^ https://x/", 0},
+		{"with OR", "RewriteCond %{HTTPS} off [OR]\nRewriteCond %{HTTP_HOST} ^www\\. [NC]\nRewriteRule ^ https://x/", "RewriteCond %{HTTPS} off [OR]\nRewriteCond %{HTTP_HOST} ^www\\. [NC]\nRewriteRule ^ https://x/", 0},
+		{"after an OR", "RewriteCond %{HTTP_HOST} ^www\\. [NC,OR]\nRewriteCond %{HTTPS} off\nRewriteRule ^ https://x/", "RewriteCond %{HTTP_HOST} ^www\\. [NC,OR]\nRewriteCond %{HTTPS} off\nRewriteRule ^ https://x/", 0},
+		{"HTTPS on is not a redirect to https", "RewriteCond %{HTTPS} on\nRewriteRule ^ http://x/", "RewriteCond %{HTTPS} on\nRewriteRule ^ http://x/", 0},
+		{"commented", "# RewriteCond %{HTTPS} off", "# RewriteCond %{HTTPS} off", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, n := HTTPSBehindProxy(c.in)
+			if got != c.want || n != c.n {
+				t.Errorf("got %d\n%s\nwant %d\n%s", n, got, c.n, c.want)
+			}
+		})
+	}
+}
+
+func TestIncludePaths(t *testing.T) {
+	in := "<?php\n  require_once \"/home/metalpro/public_html/beheer/lib/viewer_functions.php\";\n$x = 's:28:\"/home/metalpro/public_html/x\";';\ninclude('/home/metalpro/a.php');\n"
+	want := "<?php\n  require_once \"/var/web/vd1/public_html/beheer/lib/viewer_functions.php\";\n$x = 's:28:\"/home/metalpro/public_html/x\";';\ninclude('/var/web/vd1/a.php');\n"
+	got, n := IncludePaths(in, "/home/metalpro", "/var/web/vd1")
+	if got != want || n != 2 {
+		t.Errorf("got %d\n%s", n, got)
+	}
+}

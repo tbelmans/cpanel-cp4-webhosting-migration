@@ -137,6 +137,25 @@ func HomePaths(content, oldHome, newHome string) (string, int) {
 	return out, n
 }
 
+var reInclude = regexp.MustCompile(`(?i)\b(require|include)(_once)?\b`)
+
+// IncludePaths is HomePaths for a PHP file, limited to its require and
+// include lines: an old site loading its library by absolute path
+// (require_once "/home/<user>/public_html/lib/…") fails on CP4, while the
+// rest of the file (data, serialized caches) is left as it is.
+func IncludePaths(content, oldHome, newHome string) (string, int) {
+	lines := strings.Split(content, "\n")
+	n := 0
+	for i, l := range lines {
+		if !reInclude.MatchString(l) {
+			continue
+		}
+		next, k := HomePaths(l, oldHome, newHome)
+		lines[i], n = next, n+k
+	}
+	return strings.Join(lines, "\n"), n
+}
+
 var rePHPBinary = regexp.MustCompile(`(^|[\s;&|(])(/usr/local/bin/php|/usr/bin/php|/opt/cpanel/ea-php\d+/root/usr/bin/php(-cgi)?|/opt/alt/php\d+/usr/bin/php(-cgi)?|/usr/local/bin/ea-php\d+|ea-php\d+)(\s|$)`)
 
 var reDirectoryIndex = regexp.MustCompile(`(?mi)^\s*DirectoryIndex\s`)
@@ -166,4 +185,39 @@ func CronCommand(cmd, oldHome, newHome string) string {
 		}
 		cmd = next
 	}
+}
+
+var (
+	// A condition that sends plain http to https: %{HTTPS} off / !on /
+	// !=on, or %{SERVER_PORT} 80 / !443 / !=443 (optionally ^…$, flags).
+	reHTTPSCond = regexp.MustCompile(`(?i)^(\s*)RewriteCond\s+%\{(HTTPS\}\s+("?)(off|!on|!=on|\^off\$)|SERVER_PORT\}\s+("?)(80|\^80\$|!443|!=443|!\^443\$))"?(\s+\[[^\]]*\])?\s*$`)
+	reORFlag    = regexp.MustCompile(`(?i)\[[^\]]*\bOR\b[^\]]*\]\s*$`)
+	reXFPCond   = regexp.MustCompile(`(?i)^\s*RewriteCond\s+%\{HTTP:X-Forwarded-Proto\}`)
+)
+
+// HTTPSBehindProxy adds "RewriteCond %{HTTP:X-Forwarded-Proto} !https"
+// after each rewrite condition that sends plain http to https. On CP4 TLS
+// ends at the proxy: Apache always sees http, so such a redirect loops for
+// ever ("stopped after 10 redirects"). A condition joined with [OR], on its
+// own line or the one before, is left alone: adding one there would change
+// what the rule means. changed counts the conditions added.
+func HTTPSBehindProxy(content string) (out string, changed int) {
+	lines := strings.Split(content, "\n")
+	var res []string
+	for i, line := range lines {
+		res = append(res, line)
+		m := reHTTPSCond.FindStringSubmatch(line)
+		if m == nil || reORFlag.MatchString(line) {
+			continue
+		}
+		if i > 0 && reORFlag.MatchString(lines[i-1]) && strings.Contains(strings.ToLower(lines[i-1]), "rewritecond") {
+			continue
+		}
+		if (i > 0 && reXFPCond.MatchString(lines[i-1])) || (i+1 < len(lines) && reXFPCond.MatchString(lines[i+1])) {
+			continue
+		}
+		res = append(res, m[1]+"RewriteCond %{HTTP:X-Forwarded-Proto} !https")
+		changed++
+	}
+	return strings.Join(res, "\n"), changed
 }

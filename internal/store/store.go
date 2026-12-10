@@ -672,8 +672,8 @@ type Filter struct {
 	// ManySites: only accounts with more sites than a CP4 project holds
 	// (MaxSites), as the account scan counted them.
 	ManySites bool
-	Limit    int
-	Offset   int
+	Limit     int
+	Offset    int
 }
 
 // List returns a page of jobs and the total that match.

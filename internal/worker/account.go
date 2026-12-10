@@ -268,7 +268,8 @@ func (w *Worker) copyHome(ctx context.Context, job *store.Job, src, dst remote.H
 
 // fixSiteFiles adapts what cPanel left in the copied files to CP4:
 // php_value lines and PHP handlers in .htaccess (a 500 on CP4) become
-// .user.ini values, /home/<user> paths become the CP4 home, and the
+// .user.ini values, https redirects in .htaccess also test
+// X-Forwarded-Proto (they loop behind CP4's proxy otherwise), /home/<user> paths become the CP4 home, and the
 // account's PHP selector values go into each site's .user.ini.
 func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Host, lg *jobLog) error {
 	t := &job.Target
@@ -280,7 +281,7 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 	// Wordfence load their code by absolute path.
 	find := fmt.Sprintf(`cd %s && grep -rlIE --include=.htaccess --include=.user.ini --include=php.ini --include=wp-config.php --include=configuration.php --include=.env --include=config.inc.php --include=settings.dat.php --include=bootstrap.php --include=wordfence-waf.php `+
 		`--exclude-dir=logs --exclude-dir=sessions --exclude-dir=varnish --exclude-dir=node_modules --exclude-dir=.git `+
-		`-e 'php_(admin_)?(value|flag)' -e 'x-httpd-' -e 'lsphp' -e %s . 2>/dev/null | head -2000 || true`, home, remote.Quote(t.SourceHome))
+		`-e 'php_(admin_)?(value|flag)' -e 'x-httpd-' -e 'lsphp' -e '%%\{(HTTPS|SERVER_PORT)\}' -e %s . 2>/dev/null | head -2000 || true`, home, remote.Quote(t.SourceHome))
 	out, err := dst.Run(ctx, find)
 	if err != nil {
 		return fail(store.CodeData, "find files to adapt: %v", err)
@@ -301,10 +302,11 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 			continue
 		}
 		next, nPaths := rewrite.HomePaths(content, t.SourceHome, t.TargetHome)
-		nPHP := 0
+		nPHP, nTLS := 0, 0
 		if path.Base(f) == ".htaccess" {
 			var ini map[string]string
 			next, ini, nPHP = rewrite.HTAccess(next)
+			next, nTLS = rewrite.HTTPSBehindProxy(next)
 			if len(ini) > 0 {
 				dir := path.Dir(f)
 				if iniByDir[dir] == nil {
@@ -328,7 +330,48 @@ func (w *Worker) fixSiteFiles(ctx context.Context, job *store.Job, dst remote.Ho
 		if nPaths > 0 {
 			what = append(what, fmt.Sprintf("%d home path(s)", nPaths))
 		}
+		if nTLS > 0 {
+			what = append(what, fmt.Sprintf("%d https redirect(s) made to stop behind CP4's proxy", nTLS))
+		}
 		lg.Info("%s: %s", f, strings.Join(what, ", "))
+	}
+
+	// PHP files that load code by the old home's absolute path: only their
+	// require/include lines change.
+	done := map[string]bool{}
+	for _, f := range files {
+		done[strings.TrimPrefix(f, "./")] = true
+	}
+	incl := fmt.Sprintf(`cd %s && grep -rlIF --include='*.php' --exclude-dir=logs --exclude-dir=sessions --exclude-dir=varnish --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=cache -e %s . 2>/dev/null | head -2000 || true`,
+		home, remote.Quote(t.SourceHome+"/"))
+	if out, err := dst.Run(ctx, incl); err != nil {
+		lg.Warn("find PHP files with the old home: %v", err)
+	} else {
+		var fixed []string
+		for _, f := range strings.Fields(out) {
+			f = strings.TrimPrefix(f, "./")
+			if done[f] || strings.ContainsAny(f, "'\"`$\\") {
+				continue
+			}
+			p := t.TargetHome + "/" + f
+			content, err := dst.Run(ctx, "cat "+remote.Quote(p))
+			if err != nil {
+				continue
+			}
+			next, n := rewrite.IncludePaths(content, t.SourceHome, t.TargetHome)
+			if n == 0 {
+				continue
+			}
+			// No .pre-migration copy: in a web folder the server would hand
+			// out that copy of a PHP file as text.
+			if _, err := dst.RunInput(ctx, "cat > "+remote.Quote(p+".tmp")+" && mv "+remote.Quote(p+".tmp")+" "+remote.Quote(p), strings.NewReader(next)); err != nil {
+				return fail(store.CodeData, "rewrite %s: %v", f, err)
+			}
+			fixed = append(fixed, f)
+		}
+		if len(fixed) > 0 {
+			lg.Info("old home path in the require/include lines of %d PHP file(s): %s", len(fixed), strings.Join(fixed, ", "))
+		}
 	}
 
 	// The account-wide selector values go to every site folder; values from

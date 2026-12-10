@@ -582,8 +582,14 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		// only this file. The home that was just copied may hold the
 		// customer's ~/.my.cnf with the cPanel user and password, which is
 		// read last and would win ("Access denied for user '<cpanel user>'").
-		err := remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst,
-			"mysql --defaults-file="+cnfPath+" "+remote.Quote(d.Name))
+		load := "mysql --defaults-file=" + cnfPath + " " + remote.Quote(d.Name)
+		err := remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst, load)
+		if err != nil && strings.Contains(err.Error(), "ERROR 1071") {
+			// The dump drops each table before creating it, so it loads
+			// again from the start.
+			lg.Warn("database %s: an index is too long for MyISAM on CP4: loading it again with its MyISAM tables as InnoDB", d.Source)
+			err = remote.Pipe(ctx, src, source.DumpCommandInnoDB(d.Source), dst, load)
+		}
 		_, _ = dst.Run(context.Background(), "rm -f "+cnfPath)
 		if err != nil {
 			return fail(store.CodeData, "database %s: %v", d.Source, err)

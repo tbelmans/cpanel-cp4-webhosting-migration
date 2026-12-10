@@ -21,3 +21,11 @@ func TestParseAccountSites(t *testing.T) {
 		t.Error("a refused list gave no error")
 	}
 }
+
+func TestDumpCommandInnoDB(t *testing.T) {
+	cmd := DumpCommandInnoDB("db1")
+	want := ` | sed -E 's/^\) ENGINE=MyISAM/) ENGINE=InnoDB/'`
+	if len(cmd) < len(want) || cmd[len(cmd)-len(want):] != want {
+		t.Errorf("got %s", cmd)
+	}
+}
