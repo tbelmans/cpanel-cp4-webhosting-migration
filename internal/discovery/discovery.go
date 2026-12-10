@@ -93,7 +93,7 @@ func Run(ctx context.Context, db *sql.DB, cfg *config.Config, st *store.Store) (
 		}
 		batch = append(batch, store.Discovered{
 			HostingID:         atoi("hosting_id"),
-			Domain:            config.NormalizeHost(get("domain")),
+			Domain:            jobDomain(get("domain")),
 			ClientID:          atoi("client_id"),
 			CPanelUser:        get("cpanel_user"),
 			SourceServer:      get("source_server"),
@@ -182,4 +182,16 @@ func hostingIDs(ctx context.Context, db *sql.DB, q string, args ...any) (map[int
 		ids[id] = true
 	}
 	return ids, rows.Err()
+}
+
+// jobDomain is the legacy hosting's domain as a job's domain: lower case,
+// without a trailing dot and without "www.". The legacy database has some
+// hostings under their www name, and the cPanel account knows the domain
+// without it ("no document root found for www.…").
+func jobDomain(s string) string {
+	d := config.NormalizeHost(s)
+	if rest, ok := strings.CutPrefix(d, "www."); ok && strings.Contains(rest, ".") {
+		return rest
+	}
+	return d
 }
