@@ -67,3 +67,34 @@ func TestKeepMailSubdomain(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+func TestChangesText(t *testing.T) {
+	moving := []string{"c-tunes.be", "www.c-tunes.be"}
+	cases := []struct {
+		name    string
+		records []cp4.Record
+		want    string
+	}{
+		{"MX to the apex, mail a CNAME to the apex", []cp4.Record{
+			{Type: "A", Name: "", Content: "185.59.17.113"},
+			{Type: "MX", Name: "", Content: "c-tunes.be.", Priority: 0},
+			{Type: "CNAME", Name: "mail", Content: "c-tunes.be."},
+		}, "mail.c-tunes.be A 185.59.17.113 instead of the CNAME to c-tunes.be., c-tunes.be MX 0 mail.c-tunes.be. instead of c-tunes.be."},
+		{"MX to the apex, no mail name", []cp4.Record{
+			{Type: "A", Name: "", Content: "185.59.17.113"},
+			{Type: "MX", Name: "", Content: "c-tunes.be.", Priority: 10},
+		}, "c-tunes.be MX 10 mail.c-tunes.be. instead of c-tunes.be., mail.c-tunes.be A 185.59.17.113"},
+		{"mail already elsewhere: nothing", []cp4.Record{
+			{Type: "A", Name: "", Content: "185.59.17.113"},
+			{Type: "MX", Name: "", Content: "mx.example.net.", Priority: 10},
+		}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := changesText(keepMail(c.records, "c-tunes.be", "", "185.59.17.113", moving, 300), "c-tunes.be")
+			if got != c.want {
+				t.Errorf("got  %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}

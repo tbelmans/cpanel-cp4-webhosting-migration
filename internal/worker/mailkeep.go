@@ -8,10 +8,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/xenius/cpanel-migration/internal/cp4"
 	"github.com/xenius/cpanel-migration/internal/store"
@@ -218,4 +220,82 @@ func keepMail(records []cp4.Record, zone, sub, oldIP string, moving []string, tt
 		}
 	}
 	return changes
+}
+
+// legacyMailRecords reads, from the domain's own nameservers ("host:port"),
+// the records keepMail looks at: the apex's A and MX, and the mail host
+// names as a CNAME or an A. It is for zones outside CP4 (the legacy DNS),
+// where the records cannot be listed; names are relative to domain.
+func legacyMailRecords(ctx context.Context, domain string, servers []string) []cp4.Record {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, srv := range servers {
+		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, srv)
+		}}
+		mxs, err := r.LookupMX(ctx, domain)
+		var dnsErr *net.DNSError
+		if err != nil && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
+			continue // this nameserver did not answer: ask the next
+		}
+		var recs []cp4.Record
+		for _, a := range lookupV4(ctx, r, domain) {
+			recs = append(recs, cp4.Record{Type: "A", Name: "", Content: a})
+		}
+		for _, mx := range mxs {
+			recs = append(recs, cp4.Record{Type: "MX", Name: "", Content: dotted(mx.Host), Priority: int(mx.Pref)})
+		}
+		for _, h := range mailHosts {
+			full := h + "." + domain
+			if cname, err := r.LookupCNAME(ctx, full); err == nil && !strings.EqualFold(strings.TrimSuffix(cname, "."), full) {
+				recs = append(recs, cp4.Record{Type: "CNAME", Name: h, Content: dotted(cname)})
+				continue
+			}
+			for _, a := range lookupV4(ctx, r, full) {
+				recs = append(recs, cp4.Record{Type: "A", Name: h, Content: a})
+			}
+		}
+		return recs
+	}
+	return nil
+}
+
+func lookupV4(ctx context.Context, r *net.Resolver, host string) []string {
+	ips, _ := r.LookupIP(ctx, "ip4", host)
+	var out []string
+	for _, ip := range ips {
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+func dotted(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".") + "."
+}
+
+// changesText says the changes for an operator to make by hand, in zone
+// file terms: "MX 0 mail.example.be. instead of example.be.", "mail A
+// 185.59.17.49 instead of the CNAME to example.be.".
+func changesText(changes []recordChange, zone string) string {
+	removed := map[string]cp4.Record{}
+	for _, c := range changes {
+		if c.Old != nil && c.New == nil {
+			removed[fqdn(c.Old.Name, zone, false)] = *c.Old
+		}
+	}
+	var out []string
+	for _, c := range changes {
+		switch {
+		case c.Old != nil && c.New != nil:
+			out = append(out, fmt.Sprintf("%s MX %d %s instead of %s", fqdn(c.New.Name, zone, false), c.New.Priority, c.New.Content, c.Old.Content))
+		case c.New != nil:
+			name := fqdn(c.New.Name, zone, false)
+			s := fmt.Sprintf("%s %s %s", name, c.New.Type, c.New.Content)
+			if old, ok := removed[name]; ok {
+				s += fmt.Sprintf(" instead of the %s to %s", old.Type, old.Content)
+			}
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, ", ")
 }

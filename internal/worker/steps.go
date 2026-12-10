@@ -1040,12 +1040,49 @@ func (w *Worker) noCP4Zone(ctx context.Context, job *store.Job) (string, error) 
 	zone, _, err := w.findZone(ctx, job.Domain)
 	switch {
 	case errors.Is(err, errNoZone), err == nil && !zone.HandledDNS:
-		return fmt.Sprintf("%s is on Xenius nameservers (%s) but its zone is not in CP4, so DNS cannot be updated from here: point %s at %s where the zone lives, then mark DNS updated (the DNS watch also notices the change)",
-			job.Domain, strings.Join(job.Nameservers, ", "), strings.Join(w.hostnames(job, []string{job.Domain}), " and "), job.TargetServerIP), nil
+		return fmt.Sprintf("%s is on Xenius nameservers (%s) but its zone is not in CP4, so DNS cannot be updated from here: point %s at %s where the zone lives%s, then mark DNS updated (the DNS watch also notices the change)",
+			job.Domain, strings.Join(job.Nameservers, ", "), strings.Join(w.hostnames(job, []string{job.Domain}), " and "), job.TargetServerIP, w.legacyKeepMail(ctx, job)), nil
 	case err != nil:
 		return "", err
 	}
 	return "", nil
+}
+
+// legacyKeepMail is the part of noCP4Zone's instruction that keeps the
+// domain's mail on the cPanel server, as cutoverDomain does in CP4 zones:
+// "; keep mail on the cPanel server: …", or "" when nothing needs to
+// change. The records are read from the domain's own nameservers.
+func (w *Worker) legacyKeepMail(ctx context.Context, job *store.Job) string {
+	domain := strings.ToLower(job.Domain)
+	if w.mailSwitched(job.ID, domain) {
+		return ""
+	}
+	var servers []string
+	for _, n := range job.Nameservers {
+		servers = append(servers, net.JoinHostPort(strings.TrimSuffix(n, "."), "53"))
+	}
+	records := legacyMailRecords(ctx, domain, servers)
+	if records == nil {
+		return fmt.Sprintf("; also check that its MX and mail.%s stay on the cPanel server (its records could not be read)", domain)
+	}
+	oldIP := job.Target.SourceIP
+	for _, r := range records {
+		if r.Type == "A" && r.Name == "" && r.Content != job.TargetServerIP {
+			oldIP = r.Content
+			break
+		}
+	}
+	if oldIP == "" {
+		return fmt.Sprintf("; also check that its MX and mail.%s stay on the cPanel server (its address is not known)", domain)
+	}
+	changes := keepMail(records, domain, "", oldIP, w.hostnames(job, []string{domain}), w.cfg.Migration.DNSTTL)
+	if len(changes) == 0 {
+		return ""
+	}
+	if noteMailClientHosts(&job.Target.Report, changes) {
+		_ = w.st.Save(job)
+	}
+	return "; keep mail on the cPanel server: " + changesText(changes, domain)
 }
 
 // cutover points the account's domains at the target server in CP4: the
