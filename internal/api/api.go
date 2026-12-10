@@ -219,7 +219,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	f := store.Filter{Query: q.Get("q"), Server: q.Get("server"), Removed: q.Get("removed") == "1"}
+	f := store.Filter{Query: q.Get("q"), Server: q.Get("server"), Removed: q.Get("removed") == "1", ManySites: q.Get("many_sites") == "1"}
 	switch q.Get("selected") {
 	case "1", "true":
 		t := true

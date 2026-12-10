@@ -3,6 +3,7 @@ package source
 import (
 	"encoding/json"
 	"errors"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -85,4 +86,49 @@ func ParseAccountsDisk(out string) (map[string]DiskUsage, error) {
 		byUser[user] = u
 	}
 	return byUser, nil
+}
+
+// AccountsSitesCommand lists every domain of a WHM server with its account
+// and document root. It only reads.
+const AccountsSitesCommand = "whmapi1 --output=json get_domain_info"
+
+// ParseAccountSites reads the output of AccountsSitesCommand: per cPanel
+// user the number of sites it would have on CP4, one per document root
+// (as PlanSites groups them: an addon's own subdomain shares its folder,
+// cPanel's temporary names are left out).
+func ParseAccountSites(out string) (map[string]int, error) {
+	var resp struct {
+		Metadata struct {
+			Result any    `json:"result"`
+			Reason string `json:"reason"`
+		} `json:"metadata"`
+		Data struct {
+			Domains []struct {
+				User    string `json:"user"`
+				Domain  string `json:"domain"`
+				Docroot string `json:"docroot"`
+			} `json:"domains"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		return nil, errors.New("the server's answer is not JSON")
+	}
+	if !truthy(resp.Metadata.Result) {
+		return nil, errors.New("WHM refused the domain list: " + strings.TrimSpace(resp.Metadata.Reason))
+	}
+	dirs := map[string]map[string]bool{}
+	for _, d := range resp.Data.Domains {
+		if d.User == "" || d.Docroot == "" || TemporaryDomain(d.Domain) {
+			continue
+		}
+		if dirs[d.User] == nil {
+			dirs[d.User] = map[string]bool{}
+		}
+		dirs[d.User][path.Clean(d.Docroot)] = true
+	}
+	out2 := make(map[string]int, len(dirs))
+	for u, ds := range dirs {
+		out2[u] = len(ds)
+	}
+	return out2, nil
 }

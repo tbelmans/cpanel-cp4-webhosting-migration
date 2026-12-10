@@ -12,7 +12,7 @@ import { SiteLinks } from "./SiteLinks";
 import { DnsEmailDialog, canMailDns, canMailMigrated } from "./DnsEmailDialog";
 import { canUpdateDns, useJobActions } from "./actions";
 import { useHideFinished, withoutFinished } from "./hideFinished";
-import { ERROR_STATUSES, FINISHED_STATUSES, MIGRATED_STATUSES } from "../types";
+import { ERROR_STATUSES, FINISHED_STATUSES, MAX_SITES, MIGRATED_STATUSES } from "../types";
 
 type Open = (id: number) => void;
 
@@ -23,6 +23,11 @@ const domainCol: Column = {
     <div>
       <div className="strong">
         {j.domain} <SiteLinks job={j} />
+        {j.sites != null && j.sites > MAX_SITES && (
+          <span className="badge badge-err badge-sites" title={`${j.sites} sites on cPanel; a CP4 project holds ${MAX_SITES}. PROVISION stops before creating anything.`}>
+            {j.sites} sites
+          </span>
+        )}
       </div>
       <div className="muted small">{j.cpanelUser}@{j.sourceServer}</div>
     </div>
@@ -42,6 +47,7 @@ const scoreCol: Column = {
 export function AllJobsView({ onOpen }: { onOpen: Open }) {
   const [selected, setSelected] = useState<Status[]>([]);
   const [search, setSearch] = useState("");
+  const [manySites, setManySites] = useState(false);
   const [hideFinished, setHideFinished] = useHideFinished();
   const toggle = (s: Status) => setSelected((cur) => (cur.includes(s) ? cur.filter((x) => x !== s) : [...cur, s]));
   // Quick filters: one click selects a group of statuses, a second click clears it.
@@ -79,6 +85,9 @@ export function AllJobsView({ onOpen }: { onOpen: Open }) {
           <button className={`chip ${isPreset(ERROR_STATUSES) ? "chip-on" : ""}`} onClick={() => preset(ERROR_STATUSES)} title="Migrations that failed a step or did not pass verification">
             With errors
           </button>
+          <button className={`chip ${manySites ? "chip-on" : ""}`} onClick={() => setManySites((v) => !v)} title={`Accounts with more than ${MAX_SITES} sites on cPanel: more than a CP4 project holds`}>
+            More than {MAX_SITES} sites
+          </button>
         </div>
         <div className="chips">
           {ALL_STATUSES.filter((s) => !(hideFinished && FINISHED_STATUSES.includes(s))).map((s) => (
@@ -105,7 +114,7 @@ export function AllJobsView({ onOpen }: { onOpen: Open }) {
           </label>
         </div>
       </div>
-      <JobsTable statuses={withoutFinished(selected, hideFinished)} search={search.trim()} columns={columns} onOpen={onOpen} empty="No jobs match. Run a discovery first?" />
+      <JobsTable statuses={withoutFinished(selected, hideFinished)} search={search.trim()} manySites={manySites} columns={columns} onOpen={onOpen} empty="No jobs match. Run a discovery first?" />
     </div>
   );
 }

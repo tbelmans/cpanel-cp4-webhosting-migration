@@ -21,6 +21,7 @@ export function JobsTable({
   server,
   selected,
   removed,
+  manySites,
   selectable,
   columns,
   onOpen,
@@ -34,6 +35,8 @@ export function JobsTable({
   selected?: boolean;
   /** Only removed jobs. */
   removed?: boolean;
+  /** Only accounts with more sites than a CP4 project holds. */
+  manySites?: boolean;
   /** Adds a checkbox column that marks jobs as cleared for migration. */
   selectable?: boolean;
   columns: Column[];
@@ -43,15 +46,15 @@ export function JobsTable({
   const qc = useQueryClient();
   const toast = useToast();
   const [page, setPage] = useState(0);
-  const key = [statuses.join(","), search ?? "", server ?? "", String(selected), String(removed)].join("|");
+  const key = [statuses.join(","), search ?? "", server ?? "", String(selected), String(removed), String(manySites)].join("|");
   const [lastKey, setLastKey] = useState(key);
   if (key !== lastKey) {
     setLastKey(key);
     setPage(0);
   }
   const q = useQuery({
-    queryKey: ["jobs", statuses, search ?? "", server ?? "", selected, removed, page],
-    queryFn: () => api.jobs({ status: statuses, q: search, server, selected, removed, limit: PAGE, offset: page * PAGE }),
+    queryKey: ["jobs", statuses, search ?? "", server ?? "", selected, removed, manySites, page],
+    queryFn: () => api.jobs({ status: statuses, q: search, server, selected, removed, manySites, limit: PAGE, offset: page * PAGE }),
     placeholderData: keepPreviousData,
   });
   const total = q.data?.total ?? 0;

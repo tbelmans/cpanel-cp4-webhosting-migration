@@ -211,6 +211,12 @@ func (w *Worker) provision(ctx context.Context, job *store.Job, lg *jobLog) erro
 			t.AppID = app.ID
 		}
 	}
+	if t.AppID == 0 && len(t.Report.Sites) > store.MaxSites {
+		// CP4 refuses the virtual hosts past its limit, so the account
+		// would land half on CP4. An existing project goes on as before.
+		return fail(store.CodeTooManySites, "%s has %d sites (folders with a website) and a CP4 project holds at most %d: nothing was created in CP4; split the account or raise the limit in CP4 first",
+			job.CPanelUser, len(t.Report.Sites), store.MaxSites)
+	}
 	if t.AppID == 0 {
 		pkg, err := w.sharedPackageID(ctx)
 		if err != nil {
@@ -685,6 +691,13 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	if where, away := w.elsewhere(ctx, job, job.Domain); away {
 		sourceIP = job.Target.SourceIP
 		lg.Info("%s points at %s, not at the cPanel server (%s): the copy is compared with the cPanel server itself", job.Domain, strings.Join(where, ", "), sourceIP)
+	}
+	if sourceIP == "" && job.Target.SourceIP != "" && behindProxy(ctx, job.Domain) {
+		// A proxy such as Cloudflare may answer the checker with its bot
+		// challenge instead of the site: the site comes from the cPanel
+		// server itself, which is what the copy was made from.
+		sourceIP = job.Target.SourceIP
+		lg.Info("%s is behind a proxy: the copy is compared with the cPanel server itself (%s)", job.Domain, sourceIP)
 	}
 	if sourceIP == "" && job.Target.SourceIP != "" {
 		if _, err := dnscheck.Lookup(ctx, job.Domain, w.cfg.Migration.Resolvers, w.cfg.Migration.XeniusNameservers, w.cfg.Migration.XeniusNSMin); dnscheck.NotFound(err) {

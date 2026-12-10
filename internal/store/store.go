@@ -67,6 +67,11 @@ const (
 	CodeInterrupted  = "INTERRUPTED"
 	CodeInvalidInput = "INVALID_INPUT"
 	CodeClosed       = "CLOSED_BY_OPERATOR"
+	CodeTooManySites = "TOO_MANY_SITES"
+
+	// MaxSites is how many sites (the website and its virtual hosts) CP4
+	// lets one project hold ("Invalid component count").
+	MaxSites = 10
 )
 
 const schema = `CREATE TABLE IF NOT EXISTS migration_jobs (
@@ -360,7 +365,10 @@ type Job struct {
 	// finished, and MigratedEmailTo where that mail went.
 	MigratedEmailSentAt *time.Time `json:"migratedEmailSentAt"`
 	MigratedEmailTo     string     `json:"migratedEmailTo"`
-	Target              Target     `json:"-"`
+	// Sites is how many sites (document roots) the account has on the
+	// cPanel server, from the account scan; nil before it ran.
+	Sites  *int   `json:"sites"`
+	Target Target `json:"-"`
 	// Report is Target.Report for the dashboard; nil before the account
 	// was inspected.
 	Report      *Report    `json:"report"`
@@ -534,6 +542,7 @@ func Open(db *sql.DB) (*Store, error) {
 		{"migration_mail_switch", "back_copy_at", "ADD COLUMN back_copy_at DATETIME NULL"},
 		{"migration_mail_switch", "back_note", "ADD COLUMN back_note VARCHAR(500) NOT NULL DEFAULT ''"},
 		{"migration_mail_switch", "mx_back_at", "ADD COLUMN mx_back_at DATETIME NULL"},
+		{"migration_account_disk", "sites", "ADD COLUMN sites INT NULL AFTER used_bytes"},
 		{"migration_mailboxes", "handover_note", "ADD COLUMN handover_note VARCHAR(500) NOT NULL DEFAULT '' AFTER handover_at"},
 	} {
 		var n int
@@ -561,7 +570,8 @@ const jobColumns = `id, hosting_id, domain, client_id, client_name, client_email
 	cp4_organisation_id, cp4_project_id, cp4_website_id, cp4_demo_url, target_server_ip,
 	status, next_step, failed_step, error_code, COALESCE(error_message, ''), COALESCE(nameservers_json, ''),
 	is_xenius_ns, diff_score, COALESCE(verification_notes, ''), COALESCE(diff_preview, ''), attempts, selected, removed_at, removed_reason, skip_dns, client_language, dns_email_sent_at, dns_email_to, dns_ticket_id, dns_ticket_number, migrated_email_sent_at, migrated_email_to, dns_reminders, dns_reminder_at,
-	COALESCE(target_json, ''), created_at, updated_at, completed_at`
+	COALESCE(target_json, ''), created_at, updated_at, completed_at,
+	(SELECT d.sites FROM migration_account_disk d WHERE d.source_server = migration_jobs.source_server AND d.cpanel_user = migration_jobs.cpanel_user)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -577,14 +587,19 @@ func scanJob(r scanner) (*Job, error) {
 		dnsMail         sql.NullTime
 		dnsReminder     sql.NullTime
 		migratedMail    sql.NullTime
+		sites           sql.NullInt64
 	)
 	err := r.Scan(&j.ID, &j.HostingID, &j.Domain, &j.ClientID, &j.ClientName, &j.ClientEmail, &j.CPanelUser, &j.SourceServer,
 		&org, &proj, &web, &j.CP4DemoURL, &j.TargetServerIP,
 		&j.Status, &j.NextStep, &j.FailedStep, &j.ErrorCode, &j.ErrorMessage, &nsJSON,
 		&isX, &score, &j.VerificationNotes, &j.DiffPreview, &j.Attempts, &j.Selected, &removed, &j.RemovedReason, &j.SkipDNS, &j.ClientLanguage, &dnsMail, &j.DNSEmailTo, &j.DNSTicketID, &j.DNSTicketNumber, &migratedMail, &j.MigratedEmailTo, &j.DNSReminders, &dnsReminder,
-		&tgtJSON, &j.CreatedAt, &j.UpdatedAt, &completed)
+		&tgtJSON, &j.CreatedAt, &j.UpdatedAt, &completed, &sites)
 	if err != nil {
 		return nil, err
+	}
+	if sites.Valid {
+		n := int(sites.Int64)
+		j.Sites = &n
 	}
 	j.CP4OrganisationID = intPtr(org)
 	j.CP4ProjectID = intPtr(proj)
@@ -654,6 +669,9 @@ type Filter struct {
 	Server   string // source_server; "-" for jobs without one
 	Selected *bool
 	Removed  bool // only removed jobs (instead of only the others)
+	// ManySites: only accounts with more sites than a CP4 project holds
+	// (MaxSites), as the account scan counted them.
+	ManySites bool
 	Limit    int
 	Offset   int
 }
@@ -685,6 +703,10 @@ func (s *Store) List(f Filter) ([]*Job, int, error) {
 	if f.Selected != nil {
 		where += " AND selected = ?"
 		args = append(args, *f.Selected)
+	}
+	if f.ManySites {
+		where += ` AND (SELECT d.sites FROM migration_account_disk d WHERE d.source_server = migration_jobs.source_server AND d.cpanel_user = migration_jobs.cpanel_user) > ?`
+		args = append(args, MaxSites)
 	}
 	var total int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM migration_jobs`+where, args...).Scan(&total); err != nil {

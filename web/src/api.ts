@@ -42,6 +42,8 @@ export interface JobQuery {
   selected?: boolean;
   /** Only removed jobs. */
   removed?: boolean;
+  /** Only accounts with more sites than a CP4 project holds. */
+  manySites?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -56,6 +58,7 @@ export const api = {
     if (q.server) p.set("server", q.server);
     if (q.selected !== undefined) p.set("selected", q.selected ? "1" : "0");
     if (q.removed) p.set("removed", "1");
+    if (q.manySites) p.set("many_sites", "1");
     if (q.limit) p.set("limit", String(q.limit));
     if (q.offset) p.set("offset", String(q.offset));
     const s = p.toString();

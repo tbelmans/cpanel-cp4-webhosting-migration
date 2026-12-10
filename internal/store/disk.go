@@ -17,6 +17,9 @@ type AccountDisk struct {
 	QuotaBytes int64
 	Unlimited  bool
 	UsedBytes  int64
+	// Sites is the number of sites (document roots) the account would have
+	// on CP4; nil when the server's domain list could not be read.
+	Sites *int
 }
 
 // DiskSummary is the disk quota and use of the accounts in the job list on
@@ -51,8 +54,8 @@ func (s *Store) ReplaceAccountDisk(server string, rows []AccountDisk, at time.Ti
 			return err
 		}
 		for _, r := range rows {
-			if _, err := tx.Exec(`INSERT INTO migration_account_disk (source_server, cpanel_user, quota_bytes, unlimited, used_bytes, scanned_at)
-				VALUES (?, ?, ?, ?, ?, ?)`, server, r.CPanelUser, r.QuotaBytes, r.Unlimited, r.UsedBytes, at); err != nil {
+			if _, err := tx.Exec(`INSERT INTO migration_account_disk (source_server, cpanel_user, quota_bytes, unlimited, used_bytes, sites, scanned_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, server, r.CPanelUser, r.QuotaBytes, r.Unlimited, r.UsedBytes, nullInt(r.Sites), at); err != nil {
 				return err
 			}
 		}

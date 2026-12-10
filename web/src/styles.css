@@ -224,6 +224,7 @@ button.attn-warn:hover:not(:disabled) { background: var(--warn-bg); border-color
 .badge-on { background: var(--good-bg); color: var(--good); }
 .badge-off { background: var(--neutral-bg); color: var(--muted); }
 .badge-err { background: var(--bad-bg); color: var(--bad); }
+.badge-sites { margin-left: 6px; vertical-align: 1px; }
 .st-pending { background: var(--neutral-bg); color: var(--muted); }
 .st-queued, .st-provisioning, .st-migrating_data, .st-verifying, .st-repairing { background: var(--info-bg); color: var(--info); }
 .st-verified, .st-dns_manual_required { background: var(--warn-bg); color: var(--warn); }

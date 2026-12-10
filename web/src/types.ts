@@ -31,6 +31,9 @@ export const ALL_STATUSES: Status[] = [
 
 export type Step = "" | "DISCOVER" | "PROVISION" | "DATA" | "VERIFY" | "DNS" | "REPAIR";
 export type RetryStep = "PROVISION" | "DATA" | "VERIFY" | "DNS";
+/** How many sites (the website and its virtual hosts) one CP4 project holds. */
+export const MAX_SITES = 10;
+
 export const RETRY_STEPS: RetryStep[] = ["PROVISION", "DATA", "VERIFY", "DNS"];
 
 export interface Config {
@@ -126,6 +129,8 @@ export interface Job {
   /** Help desk ticket opened with that mail: 0 and "" without one. */
   dnsTicketId: number;
   dnsTicketNumber: string;
+  /** Sites (folders with a website) of the account on cPanel, from the account scan; null before it ran. */
+  sites: number | null;
   /** When the "migration finished" mail was sent, and to whom. */
   migratedEmailSentAt: string | null;
   migratedEmailTo: string;

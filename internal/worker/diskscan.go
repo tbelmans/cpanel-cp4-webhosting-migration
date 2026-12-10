@@ -90,9 +90,22 @@ func (w *Worker) scanDisk(ctx context.Context, name string) store.DiskScan {
 		scan.Error = err.Error()
 		return scan
 	}
+	// The sites per account: a failure here leaves the counts unknown and
+	// the disk numbers stored.
+	var sites map[string]int
+	if out, err := h.Run(ctx, source.AccountsSitesCommand); err != nil {
+		log.Printf("disk scan %s: domain list: %v", name, err)
+	} else if sites, err = source.ParseAccountSites(out); err != nil {
+		log.Printf("disk scan %s: domain list: %v", name, err)
+	}
 	rows := make([]store.AccountDisk, 0, len(byUser))
 	for user, u := range byUser {
-		rows = append(rows, store.AccountDisk{CPanelUser: user, QuotaBytes: u.QuotaBytes, Unlimited: u.Unlimited, UsedBytes: u.UsedBytes})
+		r := store.AccountDisk{CPanelUser: user, QuotaBytes: u.QuotaBytes, Unlimited: u.Unlimited, UsedBytes: u.UsedBytes}
+		if sites != nil {
+			n := sites[user]
+			r.Sites = &n
+		}
+		rows = append(rows, r)
 	}
 	if err := w.st.ReplaceAccountDisk(name, rows, scan.At); err != nil {
 		scan.Error = "store: " + err.Error()
