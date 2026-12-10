@@ -574,7 +574,9 @@ func (s *Server) mailHandover(w http.ResponseWriter, r *http.Request) {
 
 // mailOrg sets the CP4 organisation for an account's mail. Only an
 // organisation that one of the account's mail domains belongs to (as the
-// last run found) can be chosen, or 0 for the hosting client's.
+// last run found) can be chosen, or 0 for the hosting client's; after a run
+// that failed because CP4 wants billing information to add a mail domain to
+// the client's organisation, any organisation CP4 knows.
 func (s *Server) mailOrg(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID  int `json:"id"`
@@ -594,8 +596,13 @@ func (s *Server) mailOrg(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	if body.Org < 0 {
+		writeErr(w, http.StatusBadRequest, "not an organisation id")
+		return
+	}
+	name := ""
 	if body.Org != 0 {
-		allowed := false
+		allowed := strings.Contains(mj.Error, worker.MailBillingNeeded)
 		if mj.Report != nil {
 			for _, d := range mj.Report.Domains {
 				allowed = allowed || d.OtherOrg == body.Org
@@ -605,17 +612,23 @@ func (s *Server) mailOrg(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "only the organisation one of this account's mail domains belongs to can be chosen")
 			return
 		}
+		n, err := s.wk.CP4OrganisationName(r.Context(), body.Org)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("CP4 organisation %d not found: %v", body.Org, err))
+			return
+		}
+		name = n
 	}
 	if err := s.st.SetMailOrg(body.ID, body.Org); err != nil {
 		s.fail(w, err)
 		return
 	}
-	note := fmt.Sprintf("mail of this account goes to CP4 organisation %d (the hosting client's is %v)", body.Org, orgText(job.CP4OrganisationID))
+	note := fmt.Sprintf("mail of this account goes to CP4 organisation %d %q (the hosting client's is %v)", body.Org, name, orgText(job.CP4OrganisationID))
 	if body.Org == 0 {
 		note = "mail of this account goes to the hosting client's CP4 organisation again"
 	}
 	_ = s.st.AddEvent(body.ID, "info", "OPERATOR", note)
-	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID, "org": body.Org})
+	writeJSON(w, http.StatusOK, map[string]any{"id": body.ID, "org": body.Org, "name": name})
 }
 
 func orgText(p *int) string {

@@ -689,6 +689,18 @@ func describeRecord(r cp4.Record) string {
 	return s
 }
 
+// MailBillingNeeded is why a mail domain could not be added to the
+// client's organisation: CP4 wants billing information for it. An operator
+// can then choose another organisation for the account's mail (the API
+// allows any one in that case).
+const MailBillingNeeded = "CP4 wants billing information for it, and none is given"
+
+// CP4OrganisationName is the name of a CP4 organisation; an error when CP4
+// does not know it.
+func (w *Worker) CP4OrganisationName(ctx context.Context, id int) (string, error) {
+	return w.cp4.OrganisationName(ctx, id)
+}
+
 // addMailDomain adds a mail domain that is not in CP4 to the client's
 // organisation, only so its mailgroup can carry it: not registered (action
 // "none"), DNS left with its own nameservers (CP4 does not serve it), the
@@ -719,7 +731,7 @@ func (w *Worker) addMailDomain(ctx context.Context, r *mailRun, d string) (*cp4.
 	dom, err := w.cp4.AddDomainWithoutDNS(ctx, d, typeID, licensee, r.org, ns.Nameservers)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "externalinfo") || strings.Contains(strings.ToLower(err.Error()), "billable") {
-			return nil, "CP4 wants billing information for it, and none is given"
+			return nil, MailBillingNeeded
 		}
 		return nil, fmt.Sprintf("CP4 refused to add it: %v", err)
 	}

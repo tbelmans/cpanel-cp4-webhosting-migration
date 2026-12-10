@@ -46,6 +46,9 @@ export const PHASE: Record<MovePhase, { label: string; color: ChipColor }> = {
   STOPPED: { label: "Move stopped", color: "default" },
 };
 
+/** The end of a run's error when CP4 wants billing information to add a mail domain to the client's organisation (worker.MailBillingNeeded): another organisation can be chosen. */
+export const BILLING_NEEDED = "CP4 wants billing information for it, and none is given";
+
 /** Days since the customer got the records to set, for a move that waits for them (null otherwise). */
 export function daysWaiting(phase: MovePhase, actionMailAt: string | null): number | null {
   if (phase !== "WAITING_DNS" || !actionMailAt) return null;

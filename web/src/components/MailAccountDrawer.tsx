@@ -6,6 +6,7 @@ import Chip from "@mui/material/Chip";
 import Drawer from "@mui/material/Drawer";
 import IconButton from "@mui/material/IconButton";
 import Stack from "@mui/material/Stack";
+import TextField from "@mui/material/TextField";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
@@ -34,6 +35,7 @@ import {
   useMailHandover,
   useMailSwitchNow,
   useMailRevert,
+  BILLING_NEEDED,
 } from "./mailMigration";
 import { MailPreviewDialog, type MoveMail } from "./MailPreviewDialog";
 import Dialog from "@mui/material/Dialog";
@@ -141,6 +143,7 @@ export function MailAccountDrawer({ id, onClose }: { id: number | null; onClose:
   const remind = useMailRemind();
   const handover = useMailHandover();
   const [confirmHandover, setConfirmHandover] = useState(false);
+  const [orgInput, setOrgInput] = useState("");
   const [preview, setPreview] = useState<MoveMail | null>(null);
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [notifyCustomer, setNotifyCustomer] = useState(true);
@@ -252,6 +255,34 @@ export function MailAccountDrawer({ id, onClose }: { id: number | null; onClose:
                 customer, use that organisation for this account's mail, then create the mailboxes again.
               </Alert>
             ))}
+          {d.mail.error.includes(BILLING_NEEDED) && (
+            <Alert severity="warning" sx={{ mt: 2 }}>
+              CP4 only adds a mail domain to the client's organisation ({d.job.cp4OrganisationId ?? "none"}) with billing information. To put this account's mail in
+              another CP4 organisation, give its id, then create the mailboxes again.
+              <Stack
+                component="form"
+                direction="row"
+                sx={{ mt: 1.25, gap: 1, alignItems: "center" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const org = Number(orgInput);
+                  if (Number.isInteger(org) && org > 0) chooseOrg.mutate({ id: d.job.id, org }, { onSuccess: () => setOrgInput("") });
+                }}
+              >
+                <TextField
+                  size="small"
+                  label="CP4 organisation id"
+                  value={orgInput}
+                  onChange={(e) => setOrgInput(e.target.value.replace(/\D/g, ""))}
+                  slotProps={{ htmlInput: { inputMode: "numeric" } }}
+                  sx={{ width: 190, bgcolor: "background.paper" }}
+                />
+                <Button type="submit" variant="outlined" color="inherit" disabled={!orgInput || Number(orgInput) <= 0 || chooseOrg.isPending}>
+                  {chooseOrg.isPending ? "Checking…" : "Use organisation"}
+                </Button>
+              </Stack>
+            </Alert>
+          )}
           {d.mail.mailOrg > 0 && (
             <Alert
               severity="info"

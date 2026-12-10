@@ -108,7 +108,7 @@ export const api = {
   /** Queue the copy of these accounts' mail to the mail servers, with a count on both sides after it. */
   mailCopy: (ids: number[]) => post<{ queued: number }>("/mail/copy", { ids }),
   /** Choose the CP4 organisation for an account's mail (one its mail domains belong to; 0 = the client's). */
-  mailOrg: (id: number, org: number) => post<{ id: number; org: number }>("/mail/org", { id, org }),
+  mailOrg: (id: number, org: number) => post<{ id: number; org: number; name: string }>("/mail/org", { id, org }),
   /** Plan the mail move of accounts and mail each customer the announcement. */
   mailPlan: (ids: number[], at: string, shortNotice: boolean) =>
     post<{ planned: number[]; problems: Record<string, string>; at: string }>("/mail/plan", { ids, at, shortNotice }),
