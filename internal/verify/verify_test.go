@@ -1,9 +1,14 @@
 package verify
 
 import (
+	"context"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRatioMatchesDifflib(t *testing.T) {
@@ -135,5 +140,28 @@ func TestScorePageReordered(t *testing.T) {
 	scorePage(&miss, page{status: 200, body: li(a...)}, page{status: 200, body: li(b[:4]...)}, o)
 	if miss.Passed {
 		t.Errorf("a list missing six entries passed (score %.3f)", miss.Score)
+	}
+}
+
+func TestAssetStatusRateLimited(t *testing.T) {
+	saved := rateLimitWaits
+	rateLimitWaits = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { rateLimitWaits = saved }()
+
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/always" || n.Add(1) <= 2 { // one request per try: two tries refused
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	c := &client{http: srv.Client()}
+	if got := c.assetStatus(context.Background(), srv.URL+"/img.png"); got != http.StatusOK {
+		t.Errorf("after two 429s: got %d, want 200", got)
+	}
+	if got := c.assetStatus(context.Background(), srv.URL+"/always"); got != http.StatusTooManyRequests {
+		t.Errorf("always 429: got %d", got)
 	}
 }

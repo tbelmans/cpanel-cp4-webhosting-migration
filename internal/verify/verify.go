@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -414,10 +415,17 @@ func (c *client) get(ctx context.Context, pathQuery string) (page, error) {
 // status asks for one asset and returns its HTTP status (0 when the
 // request failed). HEAD first; servers that refuse HEAD get a GET.
 func (c *client) status(ctx context.Context, u string) int {
+	st, _ := c.statusWait(ctx, u)
+	return st
+}
+
+// statusWait is status, with the wait a 429 asks for (Retry-After in
+// seconds, 0 when absent).
+func (c *client) statusWait(ctx context.Context, u string) (int, time.Duration) {
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
 		req, err := http.NewRequestWithContext(ctx, method, u, nil)
 		if err != nil {
-			return 0
+			return 0, 0
 		}
 		req.Header.Set("User-Agent", userAgent)
 		if method == http.MethodGet {
@@ -432,9 +440,42 @@ func (c *client) status(ctx context.Context, u string) int {
 		if method == http.MethodHead && (res.StatusCode == http.StatusMethodNotAllowed || res.StatusCode == http.StatusNotImplemented) {
 			continue
 		}
-		return res.StatusCode
+		var wait time.Duration
+		if n, err := strconv.Atoi(strings.TrimSpace(res.Header.Get("Retry-After"))); err == nil && n > 0 {
+			wait = time.Duration(n) * time.Second
+		}
+		return res.StatusCode, wait
 	}
-	return 0
+	return 0, 0
+}
+
+// rateLimitWaits are the pauses before asking again for an asset the
+// server answered 429 (Too Many Requests): the check fetches dozens of
+// assets in quick succession, and a rate limit in front of the site may
+// refuse a few. A Retry-After header longer than the pause is honoured up
+// to maxRateLimitWait.
+var rateLimitWaits = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+const maxRateLimitWait = 15 * time.Second
+
+// assetStatus is status for an asset, asked again after a 429.
+func (c *client) assetStatus(ctx context.Context, u string) int {
+	st, retryAfter := c.statusWait(ctx, u)
+	for _, wait := range rateLimitWaits {
+		if st != http.StatusTooManyRequests {
+			break
+		}
+		if retryAfter > wait {
+			wait = min(retryAfter, maxRateLimitWait)
+		}
+		select {
+		case <-ctx.Done():
+			return st
+		case <-time.After(wait):
+		}
+		st, retryAfter = c.statusWait(ctx, u)
+	}
+	return st
 }
 
 // ---- links and assets -------------------------------------------------------
@@ -568,16 +609,20 @@ func checkAssets(ctx context.Context, src, tgt *client, paths []string) []string
 		go func(p string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ts := tgt.status(ctx, tgt.scheme+"://"+tgt.domain+p)
+			ts := tgt.assetStatus(ctx, tgt.scheme+"://"+tgt.domain+p)
 			if ts >= 200 && ts < 400 {
 				return
 			}
-			ss := src.status(ctx, src.scheme+"://"+src.domain+p)
+			ss := src.assetStatus(ctx, src.scheme+"://"+src.domain+p)
 			if ss < 200 || ss >= 400 {
 				return // broken on the old server too
 			}
 			mu.Lock()
-			broken = append(broken, fmt.Sprintf("%s: target HTTP %d (source %d)", p, ts, ss))
+			note := fmt.Sprintf("%s: target HTTP %d (source %d)", p, ts, ss)
+			if ts == http.StatusTooManyRequests {
+				note += ", still rate-limited after waiting"
+			}
+			broken = append(broken, note)
 			mu.Unlock()
 		}(p)
 	}
