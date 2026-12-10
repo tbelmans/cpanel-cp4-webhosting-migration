@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -254,8 +255,7 @@ func comparePage(pth string, sp, tp page, o Options) PageResult {
 			pr.Note = fmt.Sprintf("source answered HTTP %d with an empty page", sp.status)
 			return pr
 		}
-		pr.Score = Ratio(tokens(Normalize(sp.body, o.Domain, "")), tokens(Normalize(tp.body, o.Domain, o.DemoHost)))
-		pr.Passed = pr.Score >= o.Threshold
+		scorePage(&pr, sp, tp, o)
 		if !pr.Passed {
 			pr.Note = fmt.Sprintf("source and target both answer HTTP %d, but the pages differ: similarity %.1f%% below threshold %.0f%%", sp.status, pr.Score*100, o.Threshold*100)
 		}
@@ -269,12 +269,35 @@ func comparePage(pth string, sp, tp page, o Options) PageResult {
 		pr.Note = "target page shows an error: " + p
 		return pr
 	}
-	pr.Score = Ratio(tokens(Normalize(sp.body, o.Domain, "")), tokens(Normalize(tp.body, o.Domain, o.DemoHost)))
-	pr.Passed = pr.Score >= o.Threshold
+	scorePage(&pr, sp, tp, o)
 	if !pr.Passed {
 		pr.Note = fmt.Sprintf("similarity %.1f%% below threshold %.0f%%", pr.Score*100, o.Threshold*100)
 	}
 	return pr
+}
+
+// scorePage sets Score and Passed. A page below the threshold whose lines
+// are the same in another order passes with a note: lists whose order the
+// database chooses (rows that tie on the sort, such as WooCommerce's
+// category widget) come back in another order from MySQL on CP4 than from
+// the cPanel server's. Missing or changed content still counts.
+func scorePage(pr *PageResult, sp, tp page, o Options) {
+	a, b := Normalize(sp.body, o.Domain, ""), Normalize(tp.body, o.Domain, o.DemoHost)
+	pr.Score = Ratio(tokens(a), tokens(b))
+	pr.Passed = pr.Score >= o.Threshold
+	if pr.Passed {
+		return
+	}
+	if r := Ratio(tokens(sortedLines(a)), tokens(sortedLines(b))); r >= o.Threshold {
+		pr.Passed = true
+		pr.Note = fmt.Sprintf("same content in another order (%.1f%% in order, %.1f%% without): lists the database sorts differently on CP4", pr.Score*100, r*100)
+	}
+}
+
+func sortedLines(lines []string) []string {
+	out := slices.Clone(lines)
+	slices.Sort(out)
+	return out
 }
 
 func diffFor(pth string, sp, tp page, o Options) string {

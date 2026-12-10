@@ -582,13 +582,17 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		// only this file. The home that was just copied may hold the
 		// customer's ~/.my.cnf with the cPanel user and password, which is
 		// read last and would win ("Access denied for user '<cpanel user>'").
+		// MyISAM tables become InnoDB: CP4's MySQL refuses writes to MyISAM
+		// in a transaction (GTID consistency, ERROR 1785) and MyISAM
+		// indexes past 1000 bytes (ERROR 1071).
 		load := "mysql --defaults-file=" + cnfPath + " " + remote.Quote(d.Name)
-		err := remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst, load)
-		if err != nil && strings.Contains(err.Error(), "ERROR 1071") {
-			// The dump drops each table before creating it, so it loads
-			// again from the start.
-			lg.Warn("database %s: an index is too long for MyISAM on CP4: loading it again with its MyISAM tables as InnoDB", d.Source)
-			err = remote.Pipe(ctx, src, source.DumpCommandInnoDB(d.Source), dst, load)
+		err := remote.Pipe(ctx, src, source.DumpCommandInnoDB(d.Source), dst, load)
+		if err != nil && strings.Contains(err.Error(), "ERROR 1075") {
+			// A MyISAM-only table definition (an AUTO_INCREMENT column that
+			// does not lead an index): as it was, from the start again (the
+			// dump drops each table before creating it).
+			lg.Warn("database %s: a MyISAM table cannot be InnoDB: loading it again with the engines of the cPanel server", d.Source)
+			err = remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst, load)
 		}
 		_, _ = dst.Run(context.Background(), "rm -f "+cnfPath)
 		if err != nil {
@@ -745,6 +749,8 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 			lg.Info("  %s: skipped (%s)", p.Path, p.Note)
 		case p.Passed && p.SourceStatus != 200:
 			lg.Info("  %s: %.1f%% (the old server and CP4 both answer HTTP %d with this page)", p.Path, p.Score*100, p.SourceStatus)
+		case p.Passed && p.Note != "":
+			lg.Info("  %s: %s", p.Path, p.Note)
 		case p.Passed:
 			lg.Info("  %s: %.1f%%", p.Path, p.Score*100)
 		default:

@@ -39,6 +39,7 @@ func main() {
 	cp4Section := flag.String("cp4", "cp4", "CP4 section of the config: cp4 or staging (cp4staging)")
 	hostsFile := flag.String("hosts", "", "mail-client-notice: file of <job id> TAB <domain>[,<domain>…]")
 	send := flag.Bool("send", false, "mail-client-notice: send and record (default: only show the mails)")
+	convert := flag.Bool("convert", false, "myisam: convert the tables to InnoDB (default: only list them)")
 	demo := flag.String("demo", "", "mail-client-notice: send the first notice to this address instead, record nothing")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
@@ -55,6 +56,9 @@ Commands:
   mail-client-notice
              one-off: tell customers whose MX the website move pointed at
              mail.<domain> to use it in their mail apps (-hosts, -send)
+  myisam     list the MyISAM tables in the CP4 databases of the migrated
+             accounts (CP4's MySQL refuses writes to them in a transaction);
+             -convert makes them InnoDB
   help       this text
 
 Dry run and Auto DNS are switched in the dashboard; that setting wins over
@@ -80,7 +84,7 @@ Examples:
 		os.Exit(2)
 	}
 	switch flag.Arg(0) {
-	case "serve", "discover", "audit", "status", "mail-client-notice":
+	case "serve", "discover", "audit", "status", "mail-client-notice", "myisam":
 	default:
 		fmt.Fprintf(os.Stderr, "cpmigrate: unknown command %q\n\n", flag.Arg(0))
 		flag.Usage()
@@ -135,6 +139,10 @@ Examples:
 			log.Fatal("mail-client-notice needs -hosts")
 		}
 		if err := mailClientNotice(cfg, st, *hostsFile, *send, *demo); err != nil {
+			log.Fatal(err)
+		}
+	case "myisam":
+		if err := myisam(ctx, cfg, st, client, *convert); err != nil {
 			log.Fatal(err)
 		}
 	default:

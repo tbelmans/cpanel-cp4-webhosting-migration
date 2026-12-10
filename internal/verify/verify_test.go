@@ -114,3 +114,26 @@ func TestComparePageSameErrorStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestScorePageReordered(t *testing.T) {
+	li := func(names ...string) string {
+		s := "<html><body><h1>Shop</h1><ul>"
+		for _, n := range names {
+			s += "<li><a>" + n + "</a> <span>(3)</span></li>"
+		}
+		return s + "</ul><p>Footer text here</p></body></html>"
+	}
+	o := Options{Domain: "example.be", Threshold: 0.95}
+	a := []string{"Roman", "Psychologie", "Mens en maatschappij", "Rouwverwerking", "Management", "Thriller", "Fauna", "Filosofie", "Geluid", "Geschiedenis"}
+	b := []string{"Thriller", "Fauna", "Filosofie", "Geluid", "Geschiedenis", "Roman", "Psychologie", "Mens en maatschappij", "Rouwverwerking", "Management"}
+	var pr PageResult
+	scorePage(&pr, page{status: 200, body: li(a...)}, page{status: 200, body: li(b...)}, o)
+	if !pr.Passed || !strings.Contains(pr.Note, "another order") {
+		t.Errorf("reordered list: passed %v, score %.3f, note %q", pr.Passed, pr.Score, pr.Note)
+	}
+	var miss PageResult
+	scorePage(&miss, page{status: 200, body: li(a...)}, page{status: 200, body: li(b[:4]...)}, o)
+	if miss.Passed {
+		t.Errorf("a list missing six entries passed (score %.3f)", miss.Score)
+	}
+}
