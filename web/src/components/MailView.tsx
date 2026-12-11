@@ -9,8 +9,10 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardActionArea from "@mui/material/CardActionArea";
 import Chip from "@mui/material/Chip";
+import FormControlLabel from "@mui/material/FormControlLabel";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
+import Switch from "@mui/material/Switch";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
 import TableCell from "@mui/material/TableCell";
@@ -29,6 +31,7 @@ import { StatusBadge } from "./StatusBadge";
 import { quotaText, useMailScan, useMailServers } from "./mail";
 import { MailAccounts } from "./MailAccounts";
 import { MailAccountDrawer } from "./MailAccountDrawer";
+import { useMailAccounts } from "./mailMigration";
 
 /** The tabs of the mail section. */
 export type MailTab = "domains" | "accounts";
@@ -119,12 +122,23 @@ export function MailView({ tab, server, onServer }: { tab: MailTab; server: stri
   });
   const view = tab;
   const [search, setSearch] = useState("");
+  const [hideMoved, setHideMoved] = useState(() => localStorage.getItem("mail-domains-hide-moved") === "1");
+  const toggleHideMoved = (on: boolean) => {
+    setHideMoved(on);
+    localStorage.setItem("mail-domains-hide-moved", on ? "1" : "0");
+  };
+  // The accounts whose mail move is finished (phase MOVED), by job id.
+  const accounts = useMailAccounts(current?.server);
+  const moved = useMemo(() => new Set((accounts.data?.accounts ?? []).filter((a) => a.phase === "MOVED").map((a) => a.jobId)), [accounts.data]);
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "mailboxes", desc: true });
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     // Only domains whose mail is delivered to this server: MX pointing elsewhere is left out.
     const all = (domains.data?.domains ?? []).filter(
-      (d) => d.mxHere && (!q || d.domain.includes(q) || d.cpanelUser.toLowerCase().includes(q) || d.jobDomain.toLowerCase().includes(q)),
+      (d) =>
+        d.mxHere &&
+        !(hideMoved && d.jobId && moved.has(d.jobId)) &&
+        (!q || d.domain.includes(q) || d.cpanelUser.toLowerCase().includes(q) || d.jobDomain.toLowerCase().includes(q)),
     );
     const val = (d: MailDomain): number | string =>
       sort.key === "domain" ? d.domain : sort.key === "mailboxes" ? d.mailboxes : sort.key === "quota" ? d.quotaBytes : d.usedBytes;
@@ -134,7 +148,8 @@ export function MailView({ tab, server, onServer }: { tab: MailTab; server: stri
       const c = typeof x === "string" ? x.localeCompare(y as string) : x - (y as number);
       return (sort.desc ? -c : c) || a.domain.localeCompare(b.domain);
     });
-  }, [domains.data, search, sort]);
+  }, [domains.data, search, sort, hideMoved, moved]);
+  const movedHere = useMemo(() => (domains.data?.domains ?? []).filter((d) => d.mxHere && d.jobId && moved.has(d.jobId)).length, [domains.data, moved]);
   const elsewhere = useMemo(() => (domains.data?.domains ?? []).filter((d) => !d.mxHere).sort((a, b) => a.domain.localeCompare(b.domain)), [domains.data]);
   const total = rows.reduce(
     (t, d) => ({ mailboxes: t.mailboxes + d.mailboxes, unlimited: t.unlimited + d.unlimited, quota: t.quota + d.quotaBytes, used: t.used + d.usedBytes }),
@@ -180,6 +195,12 @@ export function MailView({ tab, server, onServer }: { tab: MailTab; server: stri
               </Typography>
             </Box>
             <Stack direction="row" useFlexGap sx={{ gap: 1.5, alignItems: "center", flexWrap: "wrap" }}>
+              {current.scannedAt && view === "domains" && (
+                <FormControlLabel
+                  control={<Switch checked={hideMoved} onChange={(e) => toggleHideMoved(e.target.checked)} />}
+                  label={`Hide finished migrations${movedHere ? ` (${movedHere})` : ""}`}
+                />
+              )}
               {current.scannedAt && view === "domains" && (
                 <TextField
                   size="small"
@@ -283,7 +304,13 @@ export function MailView({ tab, server, onServer }: { tab: MailTab; server: stri
                     {rows.length === 0 && (
                       <TableRow>
                         <TableCell colSpan={6} sx={{ color: "text.secondary" }}>
-                          {domains.isLoading ? "Loading…" : search ? "No domain matches the search." : "No account on this server has a mailbox."}
+                          {domains.isLoading
+                            ? "Loading…"
+                            : search
+                              ? "No domain matches the search."
+                              : hideMoved && movedHere
+                                ? "Every domain's mail has moved; switch off Hide finished migrations to see them."
+                                : "No account on this server has a mailbox."}
                         </TableCell>
                       </TableRow>
                     )}
