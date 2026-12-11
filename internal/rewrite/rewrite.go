@@ -29,6 +29,9 @@ var Files = []File{
 	{Path: "manager/includes/config.inc.php", Apply: MODX}, // MODX Evolution
 	{Path: "core/config/config.inc.php", Apply: MODX},      // MODX Revolution
 	{Path: "data/settings.dat.php", Apply: CMSBuilder},     // CMS Builder, inside its admin folder
+	{Path: "app/etc/local.xml", Apply: Magento1},           // Magento 1
+	{Path: "sites/default/settings.php", Apply: Drupal},    // Drupal 7 and 8+
+	{Path: "typo3conf/localconf.php", Apply: TYPO3},        // TYPO3 4
 }
 
 // FileFor returns the known configuration file that the path p is (p is the
@@ -316,6 +319,12 @@ func ConfiguredDBName(path, content string) string {
 				return m[1]
 			}
 		}
+	case "app/etc/local.xml":
+		return magentoDBName(content)
+	case "sites/default/settings.php":
+		return drupalDBName(content)
+	case "typo3conf/localconf.php":
+		return typo3DBName(content)
 	case "manager/includes/config.inc.php", "core/config/config.inc.php":
 		if m := regexp.MustCompile("(?m)^\\s*\\$dbase\\s*=\\s*['\"]`?([^`'\"]+)`?['\"]").FindStringSubmatch(content); m != nil {
 			return m[1]

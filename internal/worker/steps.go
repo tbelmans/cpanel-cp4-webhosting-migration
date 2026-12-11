@@ -663,6 +663,9 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		return err
 	}
 	w.applyPHPLimits(ctx, job, dst, lg)
+	if err := w.fixTYPO3Paths(ctx, job, dst, lg); err != nil {
+		return err
+	}
 	w.migrateCrons(ctx, job, lg)
 	_ = w.st.Save(job)
 

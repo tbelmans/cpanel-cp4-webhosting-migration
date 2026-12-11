@@ -581,7 +581,7 @@ func (w *Worker) siteConfigs(ctx context.Context, job *store.Job, dst remote.Hos
 	// so that search goes two levels deeper.
 	skip := `-not -path '*/node_modules/*' -not -path '*/vendor/*' -not -path '*/wp-content/*' 2>/dev/null`
 	out, err := dst.Run(ctx, "{ find "+strings.Join(dirs, " ")+` -maxdepth 3 -type f \( -name wp-config.php -o -name configuration.php -o -name .env \) `+skip+
-		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' -o -path '*/data/settings.dat.php' \) `+skip+
+		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' -o -path '*/data/settings.dat.php' -o -path '*/app/etc/local.xml' -o -path '*/sites/default/settings.php' -o -path '*/typo3conf/localconf.php' \) `+skip+
 		"; } | sort -u || true")
 	if err != nil {
 		return nil, err
