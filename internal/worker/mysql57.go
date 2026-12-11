@@ -10,14 +10,25 @@ import (
 )
 
 // legacyMySQL is the MySQL version the databases of a site on this PHP
-// version (the cPanel server's) need, "" for the package's. PHP 5 cannot log
-// in to MySQL 8: users there get caching_sha2_password, which its mysqlnd
-// does not speak, and the server's default character set utf8mb4_0900 is
-// unknown to it. MySQL 5.7, which every CP4 KMO group runs next to 8.4,
+// version (the cPanel server's) need, "" for the package's. PHP before 7.2
+// cannot log in to MySQL 8: users there get caching_sha2_password, which
+// its mysqlnd does not speak, and the server's default character set
+// utf8mb4_0900 is unknown to it (PHP 7.0 sites failed like PHP 5 ones;
+// 7.2 and later pass). MySQL 5.7, which every CP4 KMO group runs next to 8.4,
 // gives mysql_native_password.
 func legacyMySQL(phpVersion string) string {
-	major, err := strconv.Atoi(strings.SplitN(strings.TrimSpace(phpVersion), ".", 2)[0])
-	if err != nil || major >= 7 {
+	parts := strings.SplitN(strings.TrimSpace(phpVersion), ".", 3)
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return ""
+	}
+	minor := 0
+	if len(parts) > 1 {
+		if minor, err = strconv.Atoi(parts[1]); err != nil {
+			return ""
+		}
+	}
+	if major > 7 || (major == 7 && minor >= 2) {
 		return ""
 	}
 	return "5.7"
