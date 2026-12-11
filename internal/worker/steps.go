@@ -417,6 +417,13 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 		lg.Warn("no config file names a database; %s goes to the package database", ordered[0])
 	}
 
+	legacy := legacyMySQL(t.PHPVersion)
+	if legacy != "" {
+		if err := w.retireNewMySQL(ctx, job, legacy, lg); err != nil {
+			return err
+		}
+	}
+
 	for i, srcDB := range ordered {
 		idx := -1
 		for j := range t.Databases {
@@ -430,17 +437,21 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 		}
 		d := &t.Databases[idx] // no append below, so the pointer stays valid
 		if d.ComponentID == 0 {
-			if i == 0 && t.MySQLComponentID != 0 {
+			if i == 0 && t.MySQLComponentID != 0 && legacy == "" {
 				d.ComponentID = t.MySQLComponentID
 			} else {
 				pass := password()
 				name := strings.ReplaceAll(strings.TrimPrefix(srcDB, job.CPanelUser+"_"), "_", "-")
-				id, err := w.createMySQL(ctx, t.AppID, t.MySQLComponentID, name, pass)
+				id, err := w.createMySQL(ctx, t.AppID, t.MySQLComponentID, legacy, name, pass)
 				if err != nil {
 					return fmt.Errorf("database for %s: %w", srcDB, err)
 				}
 				d.ComponentID, d.Pass = id, pass
-				lg.Info("created database component %d for %s", id, srcDB)
+				if legacy != "" {
+					lg.Info("created database component %d for %s on MySQL %s (PHP %s cannot log in to MySQL 8)", id, srcDB, legacy, t.PHPVersion)
+				} else {
+					lg.Info("created database component %d for %s", id, srcDB)
+				}
 			}
 			_ = w.st.Save(job)
 		}
@@ -499,12 +510,11 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 }
 
 // createMySQL adds a database component. CP4 wants the MySQL version named:
-// that of the package database (packageDB, 0 when there is none), so every
+// version when given, else that of the package database (packageDB, 0 when there is none), so every
 // database of the account lands on the same server, else the version the
 // app's system group runs.
-func (w *Worker) createMySQL(ctx context.Context, appID, packageDB int, name, pass string) (int, error) {
-	version := ""
-	if packageDB != 0 {
+func (w *Worker) createMySQL(ctx context.Context, appID, packageDB int, version, name, pass string) (int, error) {
+	if version == "" && packageDB != 0 {
 		if comp, err := w.cp4.Component(ctx, appID, packageDB); err == nil {
 			version = comp.Param("version")
 		}
