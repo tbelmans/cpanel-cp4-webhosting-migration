@@ -669,6 +669,9 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 	if err := w.fixTYPO3Paths(ctx, job, dst, lg); err != nil {
 		return err
 	}
+	if err := w.fixSessionPaths(ctx, job, dst, lg); err != nil {
+		return err
+	}
 	w.migrateCrons(ctx, job, lg)
 	_ = w.st.Save(job)
 
