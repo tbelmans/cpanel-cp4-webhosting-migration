@@ -1063,6 +1063,7 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 		case s.wk.DryRun():
 			writeErr(w, http.StatusConflict, "dry run is on: the AI repair changes files on CP4")
 		default:
+			s.wk.RunFirst(id)
 			s.transition(w, id, []string{store.VerificationFailed}, store.Queued, step, "AI repair requested")
 		}
 		return
@@ -1081,6 +1082,7 @@ func (s *Server) retry(w http.ResponseWriter, r *http.Request) {
 		// is already right and requests a certificate that is still missing.
 		from = append(slices.Clone(retryable), store.DNSUpdated)
 	}
+	s.wk.RunFirst(id) // forgotten again when the transition is refused: the job is not queued
 	s.transition(w, id, from, store.Queued, step, "retry from "+step+" requested")
 }
 

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +51,10 @@ type Worker struct {
 
 	mu      sync.Mutex
 	running map[int]context.CancelFunc
+	// first holds jobs an operator retried one by one: they start before
+	// the rest of the queue, and also while the queue is paused. Kept in
+	// memory only: after a restart they wait in the queue as usual.
+	first map[int]bool
 
 	packageMu sync.Mutex
 	packageID int
@@ -58,7 +63,7 @@ type Worker struct {
 }
 
 func New(cfg *config.Config, st *store.Store, c *cp4.Client) *Worker {
-	w := &Worker{cfg: cfg, st: st, cp4: c, running: map[int]context.CancelFunc{}}
+	w := &Worker{cfg: cfg, st: st, cp4: c, running: map[int]context.CancelFunc{}, first: map[int]bool{}}
 	w.autoDNS.Store(cfg.Migration.AutoDNS)
 	w.dryRun.Store(cfg.IsDryRun())
 	if v, ok, err := st.Setting(settingDryRun); err != nil {
@@ -127,6 +132,7 @@ func (w *Worker) SetAutoDNS(on bool) error {
 }
 
 // Pause stops new jobs from starting; running ones finish their step chain.
+// A job an operator retries on its own (RunFirst) still starts.
 func (w *Worker) Pause()       { w.pause.Store(true) }
 func (w *Worker) Resume()      { w.pause.Store(false) }
 func (w *Worker) Paused() bool { return w.pause.Load() }
@@ -154,14 +160,17 @@ func (w *Worker) Run(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
-		for !w.Paused() && w.Running() < w.cfg.Migration.Concurrency {
+		for w.Running() < w.cfg.Migration.Concurrency {
 			w.mu.Lock()
 			exclude := map[int]bool{}
 			for id := range w.running {
 				exclude[id] = true
 			}
 			w.mu.Unlock()
-			job, err := w.st.Claim(exclude, !w.NextNewSite().IsZero())
+			job, err := w.claimFirst(exclude)
+			if err == nil && job == nil && !w.Paused() {
+				job, err = w.st.Claim(exclude, !w.NextNewSite().IsZero())
+			}
 			if err != nil {
 				log.Printf("worker: claim: %v", err)
 				break
@@ -186,6 +195,45 @@ func (w *Worker) Run(ctx context.Context) {
 			}()
 		}
 	}
+}
+
+// RunFirst puts a job an operator retried at the front of the queue: it
+// starts before the other queued jobs, and also while the queue is paused.
+func (w *Worker) RunFirst(id int) {
+	w.mu.Lock()
+	w.first[id] = true
+	w.mu.Unlock()
+}
+
+// claimFirst claims the lowest-numbered RunFirst job that is still queued.
+// A job no longer queued (removed, finished, claimed) is forgotten; one the
+// new-site pace holds back stays for the next round.
+func (w *Worker) claimFirst(exclude map[int]bool) (*store.Job, error) {
+	w.mu.Lock()
+	ids := make([]int, 0, len(w.first))
+	for id := range w.first {
+		if !exclude[id] {
+			ids = append(ids, id)
+		}
+	}
+	w.mu.Unlock()
+	sort.Ints(ids)
+	noNewSite := !w.NextNewSite().IsZero()
+	for _, id := range ids {
+		job, queued, err := w.st.ClaimID(id, noNewSite)
+		if err != nil {
+			return nil, err
+		}
+		if job != nil || !queued {
+			w.mu.Lock()
+			delete(w.first, id)
+			w.mu.Unlock()
+		}
+		if job != nil {
+			return job, nil
+		}
+	}
+	return nil, nil
 }
 
 // stepError is a failure with the code the dashboard groups it by.

@@ -1228,6 +1228,30 @@ func (s *Store) Claim(exclude map[int]bool, noNewSite bool) (*Job, error) {
 	return nil, nil
 }
 
+// ClaimID takes the job id for the worker when it is QUEUED. queued tells
+// a job that is no longer in the queue (nothing to wait for) from one the
+// new-site pace holds back for now (noNewSite, as in Claim).
+func (s *Store) ClaimID(id int, noNewSite bool) (job *Job, queued bool, err error) {
+	res, err := s.db.Exec(`UPDATE migration_jobs SET status = 'PROVISIONING', attempts = attempts + 1
+		WHERE id = ? AND status = 'QUEUED' AND removed_at IS NULL
+		AND NOT (? AND cp4_project_id IS NULL AND next_step IN ('', 'DISCOVER', 'PROVISION', 'DONE'))`, id, noNewSite)
+	if err != nil {
+		return nil, false, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		j, err := s.Get(id)
+		return j, true, err
+	}
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM migration_jobs WHERE id = ? AND removed_at IS NULL`, id).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return nil, status == Queued, nil
+}
+
 // LastEventLike is when the newest job log line matching the LIKE pattern
 // was written, zero when there is none.
 func (s *Store) LastEventLike(pattern string) (time.Time, error) {
