@@ -26,12 +26,14 @@ var Files = []File{
 	{Path: "wp-config.php", Apply: WPConfig},
 	{Path: ".env", Apply: DotEnv},
 	{Path: "configuration.php", Apply: Joomla},
-	{Path: "manager/includes/config.inc.php", Apply: MODX}, // MODX Evolution
-	{Path: "core/config/config.inc.php", Apply: MODX},      // MODX Revolution
-	{Path: "data/settings.dat.php", Apply: CMSBuilder},     // CMS Builder, inside its admin folder
-	{Path: "app/etc/local.xml", Apply: Magento1},           // Magento 1
-	{Path: "sites/default/settings.php", Apply: Drupal},    // Drupal 7 and 8+
-	{Path: "typo3conf/localconf.php", Apply: TYPO3},        // TYPO3 4
+	{Path: "manager/includes/config.inc.php", Apply: MODX},   // MODX Evolution
+	{Path: "core/config/config.inc.php", Apply: MODX},        // MODX Revolution
+	{Path: "data/settings.dat.php", Apply: CMSBuilder},       // CMS Builder, inside its admin folder
+	{Path: "app/etc/local.xml", Apply: Magento1},             // Magento 1
+	{Path: "sites/default/settings.php", Apply: Drupal},      // Drupal 7 and 8+
+	{Path: "typo3conf/localconf.php", Apply: TYPO3},          // TYPO3 4
+	{Path: "app/config/parameters.php", Apply: PrestaShop17}, // PrestaShop 1.7 and 8
+	{Path: "config/settings.inc.php", Apply: PrestaShop16},   // PrestaShop 1.6
 }
 
 // FileFor returns the known configuration file that the path p is (p is the
@@ -325,6 +327,8 @@ func ConfiguredDBName(path, content string) string {
 		return drupalDBName(content)
 	case "typo3conf/localconf.php":
 		return typo3DBName(content)
+	case "app/config/parameters.php", "config/settings.inc.php":
+		return prestaShopDBName(path, content)
 	case "manager/includes/config.inc.php", "core/config/config.inc.php":
 		if m := regexp.MustCompile("(?m)^\\s*\\$dbase\\s*=\\s*['\"]`?([^`'\"]+)`?['\"]").FindStringSubmatch(content); m != nil {
 			return m[1]

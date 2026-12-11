@@ -651,6 +651,9 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 			lg.Info("%s: %d database setting(s) rewritten (%s)", rel, n, d.Source)
 		}
 	}
+	if err := w.fixCustomDBConfigs(ctx, job, dst, lg); err != nil {
+		return err
+	}
 
 	// cPanel leftovers: php_value lines, PHP handlers, /home paths (files and
 	// WordPress databases); the account's PHP settings; memory limit and
@@ -673,6 +676,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 	for _, dir := range siteDirs(t) {
 		clear := fmt.Sprintf(`cd %s || exit 0
 rm -rf wp-content/cache/* wp-content/litespeed/* cache/* storage/framework/cache/data/* storage/framework/views/* 2>/dev/null
+if [ -f app/AppKernel.php ] || [ -f bin/console ]; then rm -rf var/cache/prod/* var/cache/dev/* 2>/dev/null; fi
 if [ -f wp-config.php ] && command -v wp >/dev/null; then wp cache flush --quiet 2>/dev/null; wp rewrite flush --quiet 2>/dev/null; fi
 true`, remote.Quote(dir))
 		if _, err := dst.Run(ctx, clear); err != nil {
