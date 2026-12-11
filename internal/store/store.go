@@ -237,6 +237,10 @@ type ReportSite struct {
 	Main        bool     `json:"main"`    // the website's own component; else a virtual host
 	ComponentID int      `json:"componentId,omitempty"`
 	Note        string   `json:"note,omitempty"`
+	// Removed: an operator took this virtual host out of CP4 (its domain is
+	// not served there). PROVISION does not create it again; DNS, VERIFY
+	// and the domain lists leave its names out. Its folder stays.
+	Removed bool `json:"removed,omitempty"`
 }
 
 // ReportCron is one cron job of the account.
@@ -292,7 +296,9 @@ func (r *Report) MarkSwitched(d string) {
 func (r *Report) Domains() []string {
 	var ds []string
 	for _, s := range r.Sites {
-		ds = append(ds, s.Domains...)
+		if !s.Removed {
+			ds = append(ds, s.Domains...)
+		}
 	}
 	return ds
 }

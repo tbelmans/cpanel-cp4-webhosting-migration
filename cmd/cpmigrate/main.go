@@ -40,6 +40,12 @@ func main() {
 	hostsFile := flag.String("hosts", "", "mail-client-notice: file of <job id> TAB <domain>[,<domain>…]")
 	send := flag.Bool("send", false, "mail-client-notice: send and record (default: only show the mails)")
 	convert := flag.Bool("convert", false, "myisam: convert the tables to InnoDB (default: only list them)")
+	jobID := flag.Int("job", 0, "remove-vhost: the job id")
+	componentID := flag.Int("component", 0, "remove-vhost: the CP4 component id of the virtual host")
+	unlinked := flag.Bool("unlinked", false, "remove-vhost: every phplegacy virtual host without a URL, in all projects (listed; with -delete removed)")
+	skip := flag.String("skip", "", "remove-vhost -unlinked: job ids to leave alone, comma-separated")
+	del := flag.Bool("delete", false, "remove-vhost -unlinked: remove them (default: only list them)")
+	reason := flag.String("reason", "", "remove-vhost: why, for the job's log")
 	demo := flag.String("demo", "", "mail-client-notice: send the first notice to this address instead, record nothing")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
@@ -59,6 +65,12 @@ Commands:
   myisam     list the MyISAM tables in the CP4 databases of the migrated
              accounts (CP4's MySQL refuses writes to them in a transaction);
              -convert makes them InnoDB
+  remove-vhost
+             delete one virtual host (phplegacy component) of a job in CP4,
+             for a domain not served there (-job, -component, -reason);
+             PROVISION does not create it again, its folder stays;
+             -unlinked lists those without a URL in every project, and
+             -unlinked -delete removes them
   help       this text
 
 Dry run and Auto DNS are switched in the dashboard; that setting wins over
@@ -84,7 +96,7 @@ Examples:
 		os.Exit(2)
 	}
 	switch flag.Arg(0) {
-	case "serve", "discover", "audit", "status", "mail-client-notice", "myisam":
+	case "serve", "discover", "audit", "status", "mail-client-notice", "myisam", "remove-vhost":
 	default:
 		fmt.Fprintf(os.Stderr, "cpmigrate: unknown command %q\n\n", flag.Arg(0))
 		flag.Usage()
@@ -143,6 +155,16 @@ Examples:
 		}
 	case "myisam":
 		if err := myisam(ctx, cfg, st, client, *convert); err != nil {
+			log.Fatal(err)
+		}
+	case "remove-vhost":
+		if *unlinked {
+			if err := unlinkedVhosts(ctx, cfg, st, client, *del, *jobID, skipJobs(*skip)); err != nil {
+				log.Fatal(err)
+			}
+			break
+		}
+		if err := removeVhost(ctx, cfg, st, client, *jobID, *componentID, *reason); err != nil {
 			log.Fatal(err)
 		}
 	default:

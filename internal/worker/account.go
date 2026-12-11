@@ -60,6 +60,9 @@ func (w *Worker) inspectAccount(ctx context.Context, job *store.Job, src remote.
 		rs := store.ReportSite{Dir: s.Dir, Domains: s.Domains, Main: s.Main}
 		if p, ok := prevSite[s.Dir]; ok {
 			rs.ComponentID = p.ComponentID
+			if p.Removed {
+				rs.Removed, rs.Note = true, p.Note
+			}
 		}
 		r.Sites = append(r.Sites, rs)
 	}
@@ -194,6 +197,10 @@ func (w *Worker) provisionSites(ctx context.Context, job *store.Job, php *cp4.Co
 			if err := w.addURLs(ctx, job, t.PHPComponentID, w.hostnames(job, s.Domains), lg); err != nil {
 				return err
 			}
+			continue
+		}
+		if s.Removed {
+			lg.Info("virtual host for %s (folder %s) was removed by an operator: not created again", strings.Join(s.Domains, ", "), s.Dir)
 			continue
 		}
 		p := "/" + s.Dir

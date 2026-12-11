@@ -51,7 +51,7 @@ export function AccountReportView({ job }: { job: Job }) {
                 <td className="small">
                   {s.main ? "website" : "virtual host"}
                   {s.componentId ? <span className="muted"> #{s.componentId}</span> : !s.note && <span className="muted"> (to create)</span>}
-                  {s.note && <div className="warn-text">{s.note}</div>}
+                  {s.note && <div className={s.removed ? "muted" : "warn-text"}>{s.note}</div>}
                 </td>
               </tr>
             ))}

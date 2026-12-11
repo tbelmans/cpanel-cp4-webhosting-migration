@@ -467,6 +467,13 @@ func (c *Client) CreateComponent(ctx context.Context, appID int, params map[stri
 	return resp.Component.ID, nil
 }
 
+// DeleteComponent removes a component from an app.
+//
+//	DELETE /apps/{id}/components/{componentId}
+func (c *Client) DeleteComponent(ctx context.Context, appID, componentID int) error {
+	return c.do(ctx, http.MethodDelete, fmt.Sprintf("/apps/%d/components/%d", appID, componentID), nil, nil)
+}
+
 // PatchComponent changes component fields. CP4 wants name and type echoed
 // on every update even when they do not change.
 func (c *Client) PatchComponent(ctx context.Context, appID int, comp *Component, fields map[string]any) error {

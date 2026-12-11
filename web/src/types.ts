@@ -234,7 +234,7 @@ export interface VisualResult {
 
 /** What the account holds besides the main website, and what became of it. */
 export interface AccountReport {
-  sites: { dir: string; domains: string[] | null; main: boolean; componentId?: number; note?: string }[] | null;
+  sites: { dir: string; domains: string[] | null; main: boolean; componentId?: number; note?: string; removed?: boolean }[] | null;
   crons: { schedule: string; command: string; original: string; cronId?: number; status: "planned" | "created" | "failed"; note?: string }[] | null;
   phpSettings: string[] | null;
   memoryLimit: string;
