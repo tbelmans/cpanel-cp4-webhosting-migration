@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xenius/cpanel-migration/internal/cp4"
 	"github.com/xenius/cpanel-migration/internal/store"
 )
 
@@ -73,4 +74,12 @@ func (w *Worker) retireNewMySQL(ctx context.Context, job *store.Job, version str
 		}
 	}
 	return w.st.Save(job)
+}
+
+// componentGone reports whether CP4 says the component no longer exists
+// (HTTP 404). Any other answer, an error included, counts as present: only
+// a sure absence may lead to a new component.
+func componentGone(ctx context.Context, c *cp4.Client, appID, compID int) bool {
+	_, err := c.Component(ctx, appID, compID)
+	return cp4.IsNotFound(err)
 }

@@ -582,6 +582,9 @@ func (w *Worker) siteConfigs(ctx context.Context, job *store.Job, dst remote.Hos
 	skip := `-not -path '*/node_modules/*' -not -path '*/vendor/*' -not -path '*/wp-content/*' 2>/dev/null`
 	out, err := dst.Run(ctx, "{ find "+strings.Join(dirs, " ")+` -maxdepth 3 -type f \( -name wp-config.php -o -name configuration.php -o -name .env \) `+skip+
 		"; find "+strings.Join(dirs, " ")+` -maxdepth 5 -type f \( -path '*/manager/includes/config.inc.php' -o -path '*/core/config/config.inc.php' -o -path '*/data/settings.dat.php' -o -path '*/app/etc/local.xml' -o -path '*/sites/default/settings.php' -o -path '*/typo3conf/localconf.php' -o -path '*/app/config/parameters.php' -o -path '*/config/settings.inc.php' \) `+skip+
+		// Bedrock (WordPress) keeps its .env next to config/application.php,
+		// outside the docroot: the home or a folder in it.
+		"; find "+remote.Quote(t.TargetHome)+` -maxdepth 3 -type f -path '*/config/application.php' -not -path '*/vendor/*' -not -path '*/node_modules/*' 2>/dev/null | while IFS= read -r a; do r="${a%/config/application.php}"; [ -f "$r/.env" ] && grep -qi dotenv "$a" && printf '%s\n' "$r/.env"; done`+
 		"; } | sort -u || true")
 	if err != nil {
 		return nil, err
@@ -860,4 +863,52 @@ func cpanelServiceName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// homeLinksCommand points the symbolic links in home that name a path in
+// the cPanel home (srcHome, absolute) at the same path in home: a
+// public_html that links to /home/<user>/production/www, a "current"
+// release. On CP4 the old path does not exist, and the web server answers
+// 403 ("Symbolic link not allowed or link target not accessible"). Other
+// links are left alone. It prints one line per link it changed; run again,
+// it finds none.
+func homeLinksCommand(home, srcHome string) string {
+	return fmt.Sprintf(`cd %[1]s || exit 0
+find . -xdev \( -lname %[2]s -o -lname %[3]s \) -print 2>/dev/null | while IFS= read -r l; do
+  t=$(readlink -- "$l") || continue
+  n=%[1]s"${t#%[4]s}"
+  ln -sfn -- "$n" "$l" && printf '%%s -> %%s\n' "$l" "$n"
+done
+true`, remote.Quote(home), remote.Quote(srcHome), remote.Quote(srcHome+"/*"), globEsc(srcHome))
+}
+
+// globEsc makes s match only itself in a shell pattern (inside ${t#…}).
+func globEsc(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(`*?[]\"$'`+"`", r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// fixHomeLinks runs homeLinksCommand for the job's account.
+func (w *Worker) fixHomeLinks(ctx context.Context, job *store.Job, dst remote.Host, lg *jobLog) {
+	t := &job.Target
+	src := strings.TrimSuffix(t.SourceHome, "/")
+	if src == "" || t.TargetHome == "" || src == strings.TrimSuffix(t.TargetHome, "/") {
+		return
+	}
+	out, err := dst.Run(ctx, homeLinksCommand(t.TargetHome, src))
+	if err != nil {
+		lg.Warn("symbolic links into %s: %v", src, err)
+		return
+	}
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		if l != "" {
+			lg.Info("symbolic link %s (pointed into %s)", l, src)
+		}
+	}
 }

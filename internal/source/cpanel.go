@@ -20,6 +20,17 @@ var validDomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9](
 // ValidUser reports whether s is usable as a cPanel username in commands.
 func ValidUser(s string) bool { return validUser.MatchString(s) }
 
+var validAccount = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,31}$`)
+
+// ValidAccount reports whether s is usable as the name of the cPanel
+// account a website is migrated from. Older accounts may have a dot in it
+// ("dietiste.be", "www.flanger.org"); it is safe in a shell word, and ".."
+// is refused so it never reads as a path upwards. The mail commands keep
+// to ValidUser.
+func ValidAccount(s string) bool {
+	return validAccount.MatchString(s) && !strings.Contains(s, "..") && !strings.HasSuffix(s, ".")
+}
+
 // ValidDomain reports whether s is a plain hostname.
 func ValidDomain(s string) bool { return validDomain.MatchString(s) }
 
@@ -34,7 +45,7 @@ type Account struct {
 
 // HasAccount reports whether the server has this cPanel account.
 func HasAccount(ctx context.Context, h remote.Host, user string) (bool, error) {
-	if !ValidUser(user) {
+	if !ValidAccount(user) {
 		return false, fmt.Errorf("invalid cPanel user %q", user)
 	}
 	out, err := h.Run(ctx, "test -f /var/cpanel/users/"+user+" && echo yes || echo no")
@@ -47,7 +58,7 @@ func HasAccount(ctx context.Context, h remote.Host, user string) (bool, error) {
 // Inspect reads the account's document root for domain, its databases and
 // the domain's PHP version.
 func Inspect(ctx context.Context, h remote.Host, user, domain string) (*Account, error) {
-	if !ValidUser(user) {
+	if !ValidAccount(user) {
 		return nil, fmt.Errorf("invalid cPanel user %q", user)
 	}
 	if !ValidDomain(domain) {

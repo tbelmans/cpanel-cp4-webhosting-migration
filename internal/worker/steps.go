@@ -37,7 +37,7 @@ func (w *Worker) knownHosts() string {
 // sourceHost finds the cPanel server that has the job's account: the one
 // the job names, or else the first configured server that has it.
 func (w *Worker) sourceHost(ctx context.Context, job *store.Job, lg *jobLog) (remote.Host, error) {
-	if !source.ValidUser(job.CPanelUser) {
+	if !source.ValidAccount(job.CPanelUser) {
 		return remote.Host{}, fail(store.CodeInvalidInput, "invalid cPanel user %q", job.CPanelUser)
 	}
 	try := func(name string) (remote.Host, bool, error) {
@@ -436,6 +436,17 @@ func (w *Worker) provisionDatabases(ctx context.Context, job *store.Job, src rem
 			idx = len(t.Databases) - 1
 		}
 		d := &t.Databases[idx] // no append below, so the pointer stays valid
+		if d.ComponentID != 0 && componentGone(ctx, w.cp4, t.AppID, d.ComponentID) {
+			// Deleted in CP4 after an earlier run: its user is gone too, so
+			// every import fails with "Access denied". It is made again and
+			// DATA imports into the new one.
+			lg.Warn("database component %d for %s no longer exists in CP4: creating it again", d.ComponentID, srcDB)
+			if t.MySQLComponentID == d.ComponentID {
+				t.MySQLComponentID = 0
+			}
+			*d = store.Database{Source: srcDB}
+			_ = w.st.Save(job)
+		}
 		if d.ComponentID == 0 {
 			if i == 0 && t.MySQLComponentID != 0 && legacy == "" {
 				d.ComponentID = t.MySQLComponentID
@@ -595,7 +606,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 		// MyISAM tables become InnoDB: CP4's MySQL refuses writes to MyISAM
 		// in a transaction (GTID consistency, ERROR 1785) and MyISAM
 		// indexes past 1000 bytes (ERROR 1071).
-		load := "mysql --defaults-file=" + cnfPath + " " + remote.Quote(d.Name)
+		load := mysqlLoad(cnfPath, d.Name, false)
 		err := remote.Pipe(ctx, src, source.DumpCommandInnoDB(d.Source), dst, load)
 		if err != nil && strings.Contains(err.Error(), "ERROR 1075") {
 			// A MyISAM-only table definition (an AUTO_INCREMENT column that
@@ -608,7 +619,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 			// Triggers, routines and events on their own, each one tried:
 			// CP4's MySQL refuses most of them (binary logging without SUPER,
 			// ERROR 1419), which leaves the tables and data as they are.
-			code := "mysql --force --defaults-file=" + cnfPath + " " + remote.Quote(d.Name)
+			code := mysqlLoad(cnfPath, d.Name, true)
 			if cerr := remote.Pipe(ctx, src, source.CodeDumpCommand(d.Source), dst, code); cerr != nil {
 				lg.Warn("database %s: CP4 refused triggers, routines or events of it; tables and data are imported: %v", d.Source, cerr)
 				t.Report.AddFollowUp(fmt.Sprintf("Database %s (%s): CP4 refused one or more of its triggers, routines or events (see the job log). Check whether the site needs them; a trigger that adds users when a comment arrives is a known WordPress backdoor.", d.Name, d.Source))
@@ -671,6 +682,7 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 	if err := w.fixSiteFiles(ctx, job, dst, lg); err != nil {
 		return err
 	}
+	w.fixHomeLinks(ctx, job, dst, lg)
 	w.fixDBHomePaths(ctx, job, dst, lg)
 	if err := w.fixIndexOrder(ctx, job, dst, lg); err != nil {
 		return err
@@ -2037,4 +2049,16 @@ func (w *Worker) UpdateDNSNow(ctx context.Context, job *store.Job) error {
 	}
 	w.NotifyMigrated(job.ID)
 	return nil
+}
+
+// mysqlLoad is the mysql client that imports a dump into database name on
+// the target. --defaults-file must be its first option: anywhere else the
+// client stops with "unknown variable 'defaults-file=…'". force goes on
+// past a statement the server refuses.
+func mysqlLoad(cnfPath, name string, force bool) string {
+	cmd := "mysql --defaults-file=" + cnfPath
+	if force {
+		cmd += " --force"
+	}
+	return cmd + " " + remote.Quote(name)
 }

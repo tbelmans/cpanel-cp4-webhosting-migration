@@ -64,7 +64,7 @@ type Inventory struct {
 // ReadInventory reads the account. Parts that cannot be read are left
 // empty; only the domain list is required.
 func ReadInventory(ctx context.Context, h remote.Host, user string) (*Inventory, error) {
-	if !ValidUser(user) {
+	if !ValidAccount(user) {
 		return nil, fmt.Errorf("invalid cPanel user %q", user)
 	}
 	inv := &Inventory{}

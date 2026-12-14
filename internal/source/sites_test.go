@@ -86,3 +86,17 @@ func TestDumpCommands(t *testing.T) {
 		t.Errorf("a database name with a dot: %v", err)
 	}
 }
+
+func TestValidAccount(t *testing.T) {
+	for s, want := range map[string]bool{
+		"aapi": true, "dietiste.be": true, "www.flanger.org": true, "cust_1-a": true,
+		"": false, "a..b": false, "dietiste.": false, ".x": false, "Abc": false, "a b": false, "a/b": false, "a;b": false,
+	} {
+		if got := ValidAccount(s); got != want {
+			t.Errorf("ValidAccount(%q) = %v, want %v", s, got, want)
+		}
+	}
+	if ValidUser("dietiste.be") {
+		t.Error("the mail commands keep refusing a dot")
+	}
+}

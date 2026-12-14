@@ -1,6 +1,7 @@
 package rewrite
 
 import (
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -70,7 +71,7 @@ func arrayKey(key string) *regexp.Regexp {
 // connections is left for a person.
 func Drupal(content string, c Creds) (string, int) {
 	if !regexp.MustCompile(`(?m)^\s*\$databases\b`).MatchString(content) {
-		return content, 0
+		return drupal6(content, c)
 	}
 	keys := [][2]string{{"database", c.Name}, {"username", c.User}, {"password", c.Pass}, {"host", c.Host}}
 	for _, kv := range keys {
@@ -92,13 +93,50 @@ func Drupal(content string, c Creds) (string, int) {
 
 func drupalDBName(content string) string {
 	if !regexp.MustCompile(`(?m)^\s*\$databases\b`).MatchString(content) {
-		return ""
+		return drupal6DBName(content)
 	}
 	ms := arrayKey("database").FindAllStringSubmatch(content, -1)
 	if len(ms) != 1 {
 		return ""
 	}
 	return unquotePHP(ms[0][2])
+}
+
+// ---- Drupal 6: $db_url in sites/default/settings.php -----------------------
+
+// The one connection of a Drupal 6 settings.php, not inside a comment:
+// $db_url = 'mysql://user:pass@host/name'; (or mysqli://). Drupal runs
+// urldecode() on user, password, host and name. The array form
+// ($db_url['default'] = …) means several connections: left for a person.
+var reDrupal6URL = regexp.MustCompile(`(?m)^([ \t]*\$db_url[ \t]*=[ \t]*)(['"])(mysqli?)://([^'"]*)(['"])[ \t]*;`)
+
+func drupal6(content string, c Creds) (string, int) {
+	ms := reDrupal6URL.FindAllStringSubmatchIndex(content, -1)
+	if len(ms) != 1 || regexp.MustCompile(`(?m)^[ \t]*\$db_url[ \t]*\[`).MatchString(content) {
+		return content, 0
+	}
+	m := ms[0]
+	scheme := content[m[6]:m[7]]
+	u := "'" + scheme + "://" + urlEsc(c.User) + ":" + urlEsc(c.Pass) + "@" + c.Host + "/" + urlEsc(c.Name) + "';"
+	return content[:m[3]] + u + content[m[1]:], 1
+}
+
+func drupal6DBName(content string) string {
+	ms := reDrupal6URL.FindAllStringSubmatch(content, -1)
+	if len(ms) != 1 {
+		return ""
+	}
+	rest := ms[0][4]
+	i := strings.LastIndex(rest, "@")
+	j := strings.Index(rest[i+1:], "/")
+	if j < 0 {
+		return ""
+	}
+	name, err := url.QueryUnescape(rest[i+1+j+1:])
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // unquotePHP reads a simple PHP string literal.

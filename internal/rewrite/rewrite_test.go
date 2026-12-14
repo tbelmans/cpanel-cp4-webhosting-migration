@@ -194,3 +194,17 @@ func TestCMSBuilderINI(t *testing.T) {
 		t.Error("a password with a double quote was written")
 	}
 }
+
+func TestDotEnvAddsHost(t *testing.T) {
+	in := "DB_NAME=vandevelde_live\nDB_USER=vandevelde_liveu\nDB_PASSWORD='x'\nWP_ENV=production"
+	out, n := DotEnv(in, creds)
+	if n != 4 || !strings.HasSuffix(out, "WP_ENV=production\nDB_HOST=db1.internal\n") {
+		t.Fatalf("n = %d:\n%s", n, out)
+	}
+	if again, n2 := DotEnv(out, creds); again != out || n2 != 4 {
+		t.Errorf("a second run must not add another DB_HOST (n = %d):\n%s", n2, again)
+	}
+	if out, n := DotEnv("APP_KEY=x\n", creds); n != 0 || out != "APP_KEY=x\n" {
+		t.Errorf("a .env without database settings must be left alone: %q", out)
+	}
+}

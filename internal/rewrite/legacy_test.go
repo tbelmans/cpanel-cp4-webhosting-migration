@@ -127,3 +127,35 @@ func TestFileForLegacy(t *testing.T) {
 		}
 	}
 }
+
+func TestDrupal6(t *testing.T) {
+	d6 := `<?php
+ * Database URL format:
+ *   $db_url = 'mysql://username:password@localhost/databasename';
+$db_url = 'mysql://db37882:old%40pw@172.20.223.3/db37882';
+$db_prefix = '';
+`
+	if got := ConfiguredDBName("sites/default/settings.php", d6); got != "db37882" {
+		t.Fatalf("db name %q", got)
+	}
+	out, n := Drupal(d6, Creds{Name: "db1", User: "u1", Pass: "p'@/1", Host: "10.0.0.1"})
+	if n != 1 {
+		t.Fatalf("n = %d\n%s", n, out)
+	}
+	for _, want := range []string{"$db_url = 'mysql://u1:p%27%40%2F1@10.0.0.1/db1';\n", " *   $db_url = 'mysql://username:password@localhost/databasename';", "$db_prefix = '';"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s\n%s", want, out)
+		}
+	}
+	if again, _ := Drupal(out, Creds{Name: "db1", User: "u1", Pass: "p'@/1", Host: "10.0.0.1"}); again != out {
+		t.Error("a second run must change nothing")
+	}
+	mysqli := "<?php\n$db_url = \"mysqli://a:b@localhost/c\";\n"
+	if out, n := Drupal(mysqli, newCreds); n != 1 || !strings.Contains(out, "'mysqli://") {
+		t.Errorf("mysqli: n = %d\n%s", n, out)
+	}
+	arr := "<?php\n$db_url['default'] = 'mysql://a:b@localhost/c';\n$db_url['other'] = 'mysql://a:b@localhost/d';\n"
+	if _, n := Drupal(arr, newCreds); n != 0 {
+		t.Error("several connections must be left for a person")
+	}
+}

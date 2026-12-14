@@ -116,11 +116,22 @@ func DotEnv(content string, c Creds) (string, int) {
 		}
 	}
 	reURL := regexp.MustCompile(`(?m)^(\s*(?:export\s+)?DATABASE_URL\s*=\s*)["']?mysql://[^\s"']*["']?\s*$`)
+	urls := 0
 	content = reURL.ReplaceAllStringFunc(content, func(m string) string {
 		n++
+		urls++
 		u := fmt.Sprintf("mysql://%s:%s@%s/%s", urlEsc(c.User), urlEsc(c.Pass), c.Host, urlEsc(c.Name))
 		return reURL.FindStringSubmatch(m)[1] + `"` + u + `"`
 	})
+	// Without a DB_HOST line the application takes its default (Bedrock
+	// "localhost", Laravel 127.0.0.1): on CP4 the database is elsewhere.
+	if n > urls && !regexp.MustCompile(`(?m)^\s*(?:export\s+)?DB_HOST\s*=`).MatchString(content) {
+		if content != "" && !strings.HasSuffix(content, "\n") {
+			content += "\n"
+		}
+		content += "DB_HOST=" + envValue(c.Host) + "\n"
+		n++
+	}
 	return content, n
 }
 
