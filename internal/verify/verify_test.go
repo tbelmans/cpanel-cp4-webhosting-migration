@@ -165,3 +165,31 @@ func TestAssetStatusRateLimited(t *testing.T) {
 		t.Errorf("always 429: got %d", got)
 	}
 }
+
+func TestApacheForbidden(t *testing.T) {
+	cpanel := `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>403 Forbidden</title>
+</head><body>
+<h1>Forbidden</h1>
+<p>You don't have permission to access this resource.</p>
+<p>Additionally, a 404 Not Found
+error was encountered while trying to use an ErrorDocument to handle the request.</p>
+</body></html>`
+	cp4 := `<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">
+<html><head>
+<title>403 Forbidden</title>
+</head><body>
+<h1>Forbidden</h1>
+<p>You don't have permission to access this resource.</p>
+</body></html>`
+	if !apacheForbidden(cpanel) || !apacheForbidden(cp4) {
+		t.Error("Apache's 403 page not recognised")
+	}
+	if apacheForbidden("<html><title>Members only</title><h1>Log in</h1></html>") {
+		t.Error("a site's own page taken for Apache's")
+	}
+	if apacheForbidden(cp4 + strings.Repeat("x", 3000)) {
+		t.Error("a long page taken for Apache's")
+	}
+}

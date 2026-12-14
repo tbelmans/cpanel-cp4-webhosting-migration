@@ -604,6 +604,16 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 			lg.Warn("database %s: a MyISAM table cannot be InnoDB: loading it again with the engines of the cPanel server", d.Source)
 			err = remote.Pipe(ctx, src, source.DumpCommand(d.Source), dst, load)
 		}
+		if err == nil {
+			// Triggers, routines and events on their own, each one tried:
+			// CP4's MySQL refuses most of them (binary logging without SUPER,
+			// ERROR 1419), which leaves the tables and data as they are.
+			code := "mysql --force --defaults-file=" + cnfPath + " " + remote.Quote(d.Name)
+			if cerr := remote.Pipe(ctx, src, source.CodeDumpCommand(d.Source), dst, code); cerr != nil {
+				lg.Warn("database %s: CP4 refused triggers, routines or events of it; tables and data are imported: %v", d.Source, cerr)
+				t.Report.AddFollowUp(fmt.Sprintf("Database %s (%s): CP4 refused one or more of its triggers, routines or events (see the job log). Check whether the site needs them; a trigger that adds users when a comment arrives is a known WordPress backdoor.", d.Name, d.Source))
+			}
+		}
 		_, _ = dst.Run(context.Background(), "rm -f "+cnfPath)
 		if err != nil {
 			return fail(store.CodeData, "database %s: %v", d.Source, err)
@@ -718,9 +728,10 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	// A domain that is served somewhere else says nothing about the copy:
 	// the cPanel server itself is then asked for the site.
 	sourceIP := ""
-	if where, away := w.elsewhere(ctx, job, job.Domain); away {
+	mainWhere, mainAway := w.elsewhere(ctx, job, job.Domain)
+	if mainAway {
 		sourceIP = job.Target.SourceIP
-		lg.Info("%s points at %s, not at the cPanel server (%s): the copy is compared with the cPanel server itself", job.Domain, strings.Join(where, ", "), sourceIP)
+		lg.Info("%s points at %s, not at the cPanel server (%s): the copy is compared with the cPanel server itself", job.Domain, strings.Join(mainWhere, ", "), sourceIP)
 	}
 	if sourceIP == "" && job.Target.SourceIP != "" && behindProxy(ctx, job.Domain) {
 		// A proxy such as Cloudflare may answer the checker with its bot
@@ -735,6 +746,13 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 			lg.Info("%s does not exist in DNS: the copy is compared with the cPanel server itself (%s)", job.Domain, sourceIP)
 		}
 	}
+	if sourceIP == "" && job.Target.SourceIP != "" && len(resolve(ctx, job.Domain, w.cfg.Migration.Resolvers)) == 0 {
+		// The zone exists but has no address for the domain itself (only
+		// for www, or none at all): asked by name, the old server cannot
+		// be reached either.
+		sourceIP = job.Target.SourceIP
+		lg.Info("%s has no address in DNS: the copy is compared with the cPanel server itself (%s)", job.Domain, sourceIP)
+	}
 	// With the live website on another system nobody sees this copy: what
 	// the comparison finds is recorded, and does not hold the job up.
 	liveAt, liveElsewhere := w.allElsewhere(ctx, job, lg)
@@ -748,6 +766,26 @@ func (w *Worker) verify(ctx context.Context, job *store.Job, lg *jobLog) error {
 	}
 	if err != nil && liveElsewhere {
 		return w.passElsewhere(job, liveAt, []string{err.Error()}, lg)
+	}
+	if err != nil && mainAway && strings.HasPrefix(err.Error(), "source") {
+		// The main domain runs elsewhere and the cPanel server cannot show
+		// its copy (a redirect loop to the live site, an error): nobody
+		// sees that copy. The account's other domains, still on the cPanel
+		// server, are what moves to CP4, so they decide.
+		lg.Warn("%s runs elsewhere (%s) and the cPanel server cannot show its copy (%v): the other domains decide", job.Domain, strings.Join(mainWhere, ", "), err)
+		if extra := w.verifyOtherSites(ctx, job, lg); len(extra) > 0 {
+			job.Status = store.VerificationFailed
+			job.FailedStep, job.ErrorCode = store.StepVerify, store.CodeVerifyDiff
+			job.ErrorMessage = strings.Join(extra, "; ")
+			job.VerificationNotes = job.ErrorMessage
+			lg.Warn("verification failed, DNS left alone: %s", job.VerificationNotes)
+			w.addDiagnosis(ctx, job, start, extra, lg)
+			return w.afterFailedVerify(job)
+		}
+		job.VerificationNotes = fmt.Sprintf("%s runs elsewhere (%s); its copy was not compared (cPanel server: %v). The other domains match.", job.Domain, strings.Join(mainWhere, ", "), err)
+		job.Target.Report.AddFollowUp(job.VerificationNotes)
+		_ = os.RemoveAll(filepath.Join(w.cfg.Migration.StateDir, "stage", fmt.Sprintf("%d", job.ID)))
+		return nil
 	}
 	if err != nil {
 		job.Status = store.VerificationFailed

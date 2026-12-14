@@ -1,6 +1,10 @@
 package source
 
-import "testing"
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
 
 func TestParseAccountSites(t *testing.T) {
 	out := `{"metadata":{"result":1},"data":{"domains":[
@@ -27,5 +31,58 @@ func TestDumpCommandInnoDB(t *testing.T) {
 	want := ` | sed -E 's/^\) ENGINE=MyISAM/) ENGINE=InnoDB/'`
 	if len(cmd) < len(want) || cmd[len(cmd)-len(want):] != want {
 		t.Errorf("got %s", cmd)
+	}
+}
+
+// TestDumpFilter runs the dump's sed script on lines from real dumps that
+// CP4 refused: the old database's name in a view, MySQL 5.7's sql_mode and a
+// DEFINER. Table rows keep all of it.
+func TestDumpFilter(t *testing.T) {
+	if _, err := exec.LookPath("sed"); err != nil {
+		t.Skip("no sed")
+	}
+	cmd := dumpFilter("cust_db.1")
+	script := strings.TrimSuffix(strings.TrimPrefix(cmd, " | sed -E '"), "'")
+	in := strings.Join([]string{
+		"/*!50001 VIEW `omzet` AS select sum(`cust_db.1`.`kas`.`bedrag`) AS `s` from `kas` where `cust_db.1`.`kas`.`type` > 0 */;",
+		"/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;",
+		"/*!50003 SET sql_mode = 'NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION' */ ;",
+		"/*!50003 SET sql_mode = 'NO_ENGINE_SUBSTITUTION,NO_AUTO_CREATE_USER' */ ;",
+		"/*!50013 DEFINER=`cust`@`localhost` SQL SECURITY DEFINER */",
+		"`cust_dbx1`.`kas`",
+		"INSERT INTO `log` VALUES (1,'`cust_db.1`.`kas` NO_AUTO_CREATE_USER DEFINER=`a`@`b`');",
+	}, "\n") + "\n"
+	want := strings.Join([]string{
+		"/*!50001 VIEW `omzet` AS select sum(`kas`.`bedrag`) AS `s` from `kas` where `kas`.`type` > 0 */;",
+		"/*!50003 SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION' */ ;",
+		"/*!50003 SET sql_mode = 'NO_ENGINE_SUBSTITUTION' */ ;",
+		"/*!50003 SET sql_mode = 'NO_ENGINE_SUBSTITUTION' */ ;",
+		"/*!50013  SQL SECURITY DEFINER */",
+		"`cust_dbx1`.`kas`",
+		"INSERT INTO `log` VALUES (1,'`cust_db.1`.`kas` NO_AUTO_CREATE_USER DEFINER=`a`@`b`');",
+	}, "\n") + "\n"
+	c := exec.Command("sed", "-E", script)
+	c.Stdin = strings.NewReader(in)
+	out, err := c.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != want {
+		t.Errorf("got\n%s\nwant\n%s", out, want)
+	}
+}
+
+func TestDumpCommands(t *testing.T) {
+	if c := DumpCommand("db1"); !strings.Contains(c, "--skip-triggers") || strings.Contains(c, "--routines") {
+		t.Errorf("the data dump holds code: %s", c)
+	}
+	c := CodeDumpCommand("db1")
+	for _, f := range []string{"--no-data", "--no-create-info", "--triggers", "--add-drop-trigger", "--routines", "--events", "'db1'"} {
+		if !strings.Contains(c, f) {
+			t.Errorf("%s missing: %s", f, c)
+		}
+	}
+	if _, err := parseDatabases(`{"result":{"status":1,"data":[{"database":"cust8209_ocean_d9.1"}]}}`); err != nil {
+		t.Errorf("a database name with a dot: %v", err)
 	}
 }

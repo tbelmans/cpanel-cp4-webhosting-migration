@@ -137,11 +137,13 @@ func parseSingleDomainData(out string) string {
 	return resp.Result.Data.DocumentRoot
 }
 
-// validDB: the names cPanel gives databases, plus "-", which MySQL and
-// cPanel allow ("homefiel_DB-new"). The name only reaches mysqldump, as
-// one quoted argument (remote.Quote); it may not start with "-", where
-// mysqldump would read it as an option.
-var validDB = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`)
+// validDB: the names cPanel gives databases, plus "-" and ".", which MySQL
+// and cPanel allow ("homefiel_DB-new", "cust8209_ocean_d9.1"). The name
+// reaches mysqldump as one quoted argument (remote.Quote) and the dump's
+// sed script (dumpFilter), where neither character means anything but "."
+// (escaped there); it may not start with "-", where mysqldump would read it
+// as an option.
+var validDB = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
 
 func parseDatabases(out string) ([]string, error) {
 	var resp struct {
@@ -180,13 +182,44 @@ func NormalizePHP(v string) string {
 	return ""
 }
 
-// DumpCommand is the mysqldump run as root on the source server.
+// DumpCommand is the mysqldump run as root on the source server: tables,
+// views and data. Triggers, routines and events come separately
+// (CodeDumpCommand): CP4's MySQL logs binary and gives no SUPER, so it
+// refuses most of them (ERROR 1419), and one of them must not stop the
+// site's data.
 func DumpCommand(db string) string {
-	return "mysqldump --single-transaction --quick --routines --triggers --events --hex-blob " +
-		"--default-character-set=utf8mb4 --no-tablespaces " + remote.Quote(db) +
-		// A DEFINER naming the source user fails on import without SUPER;
-		// the views and routines then run as the CP4 database user.
-		" | sed -E 's/DEFINER=`[^`]+`@`[^`]+`//g'"
+	return "mysqldump --single-transaction --quick --skip-triggers --hex-blob " +
+		"--default-character-set=utf8mb4 --no-tablespaces " + remote.Quote(db) + dumpFilter(db)
+}
+
+// CodeDumpCommand dumps only the triggers, routines and events of db, each
+// dropped first, so the import can run again.
+func CodeDumpCommand(db string) string {
+	return "mysqldump --single-transaction --no-data --no-create-info --no-create-db --skip-add-drop-table " +
+		"--triggers --add-drop-trigger --routines --events " +
+		"--default-character-set=utf8mb4 --no-tablespaces " + remote.Quote(db) + dumpFilter(db)
+}
+
+// dumpFilter is the sed run on a dump before CP4 sees it, only on the lines
+// that are not table rows (INSERT INTO), so data is left alone:
+//   - a DEFINER naming the source user fails on import without SUPER; the
+//     views and routines then run as the CP4 database user;
+//   - MySQL 8 dropped the sql_mode NO_AUTO_CREATE_USER that MySQL 5.7 dumps
+//     set before each trigger and routine (ERROR 1231);
+//   - views and triggers that name their own database ("`db`.`table`")
+//     point at a database CP4 does not have after the rename (ERROR 1054).
+func dumpFilter(db string) string {
+	q := "`" + strings.ReplaceAll(db, ".", `\.`) + "`\\."
+	var b strings.Builder
+	b.WriteString(" | sed -E '")
+	for i, e := range []string{"DEFINER=`[^`]+`@`[^`]+`", ",NO_AUTO_CREATE_USER", "NO_AUTO_CREATE_USER,?", q} {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString("/^INSERT INTO /!s/" + e + "//g")
+	}
+	b.WriteString("'")
+	return b.String()
 }
 
 // DumpCommandInnoDB is DumpCommand with the MyISAM tables created as

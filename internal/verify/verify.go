@@ -43,7 +43,8 @@ type Result struct {
 	BrokenAssets  []string // "url: target HTTP 404 (source 200)"
 	// EmptySite: there is no site to compare. CP4, which lists no
 	// directories, answers 403 for the homepage, and the old server either
-	// lists an empty document root or answers 404.
+	// lists an empty document root, answers 404, or answers with Apache's
+	// own 403 page too (no index file, no listing).
 	EmptySite bool
 }
 
@@ -89,7 +90,8 @@ func Compare(ctx context.Context, o Options) (*Result, error) {
 	}
 	r.SourceStatus, r.TargetStatus = home.status, thome.status
 
-	if thome.status == http.StatusForbidden && (home.status == http.StatusNotFound || home.status == http.StatusOK && EmptyListing(home.body)) {
+	if thome.status == http.StatusForbidden && (home.status == http.StatusNotFound || home.status == http.StatusOK && EmptyListing(home.body) ||
+		home.status == http.StatusForbidden && apacheForbidden(home.body) && apacheForbidden(thome.body)) {
 		r.EmptySite, r.Passed, r.Score = true, true, 1
 		r.Pages = []PageResult{{Path: "/", SourceStatus: home.status, TargetStatus: thome.status, Score: 1, Passed: true}}
 		return r, nil
@@ -194,10 +196,20 @@ func EmptyListing(body string) bool {
 	return title == "Index of /" && empty
 }
 
+// apacheForbidden reports whether body is Apache's own 403 page, which it
+// shows for a folder without an index file; the two servers word it a
+// little differently ("Additionally, a 404 Not Found error…").
+func apacheForbidden(body string) bool {
+	return len(body) < 2048 && strings.Contains(body, "<title>403 Forbidden</title>") && strings.Contains(body, "<h1>Forbidden</h1>")
+}
+
 // EmptySiteNote says why an EmptySite result has no site to compare.
 func (r *Result) EmptySiteNote() string {
 	if r.SourceStatus == http.StatusNotFound {
 		return "no website: the old server answers 404 for the homepage, CP4 answers 403 (it lists no directories)"
+	}
+	if r.SourceStatus == http.StatusForbidden {
+		return "no website: the document root has no index file, and both servers answer with Apache's own 403 page"
 	}
 	return "no website: the old server lists an empty document root, CP4 answers 403 (it lists no directories)"
 }

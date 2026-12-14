@@ -813,6 +813,13 @@ func (w *Worker) verifyOtherSites(ctx context.Context, job *store.Job, lg *jobLo
 			if d == job.Domain {
 				continue
 			}
+			if cpanelServiceName(d) {
+				// cpanel.<domain> and webmail.<domain> open cPanel's own
+				// login on the old server (or a cPanel proxy script in
+				// the account): not a website, and CP4 has no such page.
+				lg.Info("  %s: skipped (a cPanel service name, not a website)", d)
+				continue
+			}
 			if checked >= maxOtherSites {
 				lg.Info("other domains: only the first %d checked", maxOtherSites)
 				return fails
@@ -839,4 +846,18 @@ func (w *Worker) verifyOtherSites(ctx context.Context, job *store.Job, lg *jobLo
 		}
 	}
 	return fails
+}
+
+// cpanelServiceName reports whether name is one of the host names cPanel
+// answers itself for every domain (cpanel.<domain>, webmail.<domain>, …).
+func cpanelServiceName(name string) bool {
+	label, _, ok := strings.Cut(strings.ToLower(name), ".")
+	if !ok {
+		return false
+	}
+	switch label {
+	case "cpanel", "webmail", "whm", "webdisk", "cpcalendars", "cpcontacts":
+		return true
+	}
+	return false
 }
