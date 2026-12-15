@@ -295,10 +295,10 @@ export function MailAccounts({ server }: { server: string }) {
           <Button variant="contained" disabled={forCreate.length === 0 || provision.isPending} onClick={() => setConfirm("create")}>
             Create mailboxes in CP4{forCreate.length ? ` (${forCreate.length})` : ""}
           </Button>
-          <Tooltip title={copyBlocked || "Pick a date; each customer gets the announcement now"}>
+          <Tooltip title={copyBlocked || (plan.isPending ? "A plan is being sent: each customer gets the announcement, a few seconds per account" : "Pick a date; each customer gets the announcement now")}>
             <span>
               <Button variant="outlined" disabled={!!copyBlocked || forPlan.length === 0 || plan.isPending} onClick={() => setConfirm("plan")}>
-                Plan mail move{forPlan.length ? ` (${forPlan.length})` : ""}
+                {plan.isPending ? "Planning…" : `Plan mail move${forPlan.length ? ` (${forPlan.length})` : ""}`}
               </Button>
             </span>
           </Tooltip>

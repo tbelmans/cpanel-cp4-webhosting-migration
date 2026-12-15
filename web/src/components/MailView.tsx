@@ -238,7 +238,7 @@ export function MailView({ tab, server, onServer }: { tab: MailTab; server: stri
           {!current.scannedAt ? (
             <Alert severity="info">Use “Scan {current.server}” to read its mailboxes.</Alert>
           ) : view === "accounts" ? (
-            <MailAccounts server={current.server} />
+            <MailAccounts key={current.server} server={current.server} />
           ) : (
             <>
               <TableContainer component={Paper} variant="outlined">
