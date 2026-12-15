@@ -87,6 +87,9 @@ function stageDetails(a: MailAccount): { text: string; tone?: "error" | "warning
   return out;
 }
 
+/** The account's mail is switched to CP4: catching up or moved. One that needs a look counts as not switched, so a filter never hides it. */
+const isSwitched = (a: MailAccount) => (a.phase === "CATCHING_UP" || a.phase === "MOVED") && !a.alert;
+
 /** The account's mailboxes can be created (again): part 1. */
 const canCreate = (a: MailAccount) => a.hasOrg && !MAIL_BUSY.includes(a.mailStatus);
 /** The account has mailboxes in CP4 to copy mail into: parts 2 and 3. */
@@ -218,6 +221,7 @@ export function MailAccounts({ server }: { server: string }) {
   const [search, setSearch] = useState("");
   const [todoOnly, setTodoOnly] = useState(false);
   const [waitingOnly, setWaitingOnly] = useState(false);
+  const [hideSwitched, setHideSwitched] = useState(false);
   /** Sort by mail status: problems first ("asc") or moved first ("desc"); null keeps the server's order. */
   const [byStage, setByStage] = useState<"asc" | "desc" | null>(null);
 
@@ -225,12 +229,14 @@ export function MailAccounts({ server }: { server: string }) {
   const waiting = all.filter((a) => a.phase === "WAITING_DNS");
   const overdue = waiting.filter((a) => (daysWaiting(a.phase, a.actionMailAt) ?? 0) >= OVERDUE_DAYS);
   const alerting = all.filter((a) => a.alert);
+  const switched = all.filter(isSwitched);
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     const out = (accounts.data?.accounts ?? []).filter(
       (a) =>
         (!todoOnly || a.mailStatus !== "MAIL_PROVISIONED") &&
         (!waitingOnly || a.phase === "WAITING_DNS" || !!a.alert) &&
+        (!hideSwitched || !isSwitched(a)) &&
         (!q || a.domain.toLowerCase().includes(q) || a.cpanelUser.toLowerCase().includes(q) || a.mailDomains.some((d) => d.includes(q))),
     );
     if (byStage) {
@@ -238,7 +244,7 @@ export function MailAccounts({ server }: { server: string }) {
       out.sort((a, b) => dir * (mailStage(a).order - mailStage(b).order) || a.domain.localeCompare(b.domain));
     }
     return out;
-  }, [accounts.data, search, todoOnly, waitingOnly, byStage]);
+  }, [accounts.data, search, todoOnly, waitingOnly, hideSwitched, byStage]);
   const tickable = rows.filter((a) => !blocked(a));
   const chosen = tickable.filter((a) => picked.has(a.jobId));
   const allTicked = tickable.length > 0 && chosen.length === tickable.length;
@@ -278,6 +284,12 @@ export function MailAccounts({ server }: { server: string }) {
             control={<Switch checked={waitingOnly} onChange={(e) => setWaitingOnly(e.target.checked)} />}
             label={`Waiting for customer DNS or needs a look${waiting.length + alerting.length ? ` (${new Set([...waiting, ...alerting]).size})` : ""}`}
           />
+          <Tooltip title="Hides the accounts whose mail is switched to CP4 (catching up or moved); one that needs a look stays">
+            <FormControlLabel
+              control={<Switch checked={hideSwitched} onChange={(e) => setHideSwitched(e.target.checked)} />}
+              label={`Hide switched${switched.length ? ` (${switched.length})` : ""}`}
+            />
+          </Tooltip>
         </Stack>
         <Stack direction="row" useFlexGap sx={{ gap: 1.5, flexWrap: "wrap" }}>
           <Button variant="contained" disabled={forCreate.length === 0 || provision.isPending} onClick={() => setConfirm("create")}>
@@ -405,7 +417,7 @@ export function MailAccounts({ server }: { server: string }) {
             {rows.length === 0 && (
               <TableRow>
                 <TableCell colSpan={7} sx={{ color: "text.secondary" }}>
-                  {accounts.isLoading ? "Loading…" : search || todoOnly || waitingOnly ? "No account matches." : "No account on this server has mail here. Scan the server first."}
+                  {accounts.isLoading ? "Loading…" : search || todoOnly || waitingOnly || hideSwitched ? "No account matches." : "No account on this server has mail here. Scan the server first."}
                 </TableCell>
               </TableRow>
             )}
