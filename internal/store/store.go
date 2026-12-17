@@ -1092,10 +1092,17 @@ func (s *Store) Save(j *Job) error {
 		selected = IF(? IN `+finishedSQL+`, 0, selected)
 		WHERE id = ?`,
 		j.SourceServer, nullInt(j.CP4ProjectID), nullInt(j.CP4WebsiteID), j.CP4DemoURL, j.TargetServerIP,
-		j.Status, j.NextStep, j.FailedStep, j.ErrorCode, nullStr(j.ErrorMessage),
-		string(ns), isX, score, nullStr(j.VerificationNotes), nullStr(j.DiffPreview),
+		j.Status, j.NextStep, j.FailedStep, j.ErrorCode, nullStr(validText(j.ErrorMessage)),
+		string(ns), isX, score, nullStr(validText(j.VerificationNotes)), nullStr(validText(j.DiffPreview)),
 		j.Attempts, string(tgt), completed, j.Status, j.ID)
 	return err
+}
+
+// validText replaces bytes that are not UTF-8 (a page in Latin-1 quoted in
+// a diff or a note) with U+FFFD: the database refuses them, and the failed
+// save would leave the job in its running status.
+func validText(s string) string {
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 // SaveTarget stores only a job's target (what was built in CP4 and the
