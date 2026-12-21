@@ -52,6 +52,9 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
   const [chosen, setChosen] = useChosenServer();
   const [show, setShow] = useState<Show>("all");
   const [search, setSearch] = useState("");
+  // Search every server instead of the one picked above (only while there is a search).
+  const [everywhere, setEverywhere] = useState(false);
+  const allServers = everywhere && search.trim() !== "";
   const [hideFinished, setHideFinished] = useHideFinished();
   const { remove, skipDns } = useJobActions();
   const config = useQuery({ queryKey: ["config"], queryFn: api.config, refetchInterval: false });
@@ -79,6 +82,7 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
   });
 
   const columns: Column[] = [
+    ...(allServers ? [{ key: "server", header: "Server", className: "nowrap", render: (j: Job) => label(j.sourceServer) }] : []),
     {
       key: "domain",
       header: "Domain",
@@ -276,6 +280,10 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
           </div>
           <div className="filters">
             <input type="search" placeholder="Search domain, client or cPanel user…" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <label className="toggle filters-toggle" title="Search the accounts of every server, not only this one">
+              <input type="checkbox" checked={everywhere} onChange={(e) => setEverywhere(e.target.checked)} />
+              All servers
+            </label>
             <div className="chips">
               {(["all", "selected", "unselected", "removed"] as Show[]).map((v) => (
                 <button key={v} className={`chip ${show === v ? "chip-on" : ""}`} onClick={() => setShow(v)}>
@@ -294,7 +302,7 @@ export function ServersView({ onOpen }: { onOpen: (id: number) => void }) {
           <JobsTable
             statuses={withoutFinished([], hideFinished && show !== "removed")}
             search={search.trim()}
-            server={key(current.server)}
+            server={allServers ? undefined : key(current.server)}
             selected={show === "selected" ? true : show === "unselected" ? false : undefined}
             removed={show === "removed"}
             selectable={show !== "removed"}
