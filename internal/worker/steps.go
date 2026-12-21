@@ -672,6 +672,9 @@ func (w *Worker) migrateData(ctx context.Context, job *store.Job, lg *jobLog) er
 			lg.Info("%s: %d database setting(s) rewritten (%s)", rel, n, d.Source)
 		}
 	}
+	if err := w.fixOwnCloud(ctx, job, dst, lg); err != nil {
+		return err
+	}
 	if err := w.fixCustomDBConfigs(ctx, job, dst, lg); err != nil {
 		return err
 	}
