@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,16 +69,43 @@ func (w *Worker) mxServed(ctx context.Context, domain string, stored []string) (
 	if len(nss) == 0 {
 		return false, "its nameservers are not known"
 	}
+	answered, unreachable := 0, ""
 	for _, ns := range nss {
 		records, _, err := lookupMX(ctx, domain, []string{net.JoinHostPort(ns, "53")})
 		if err != nil {
+			if nsUnreachable(err) {
+				// Not an answer: this host cannot reach that nameserver
+				// (ns4.hostedby.eu from cloud1, 2026-12-21). The others decide.
+				unreachable = ns
+				continue
+			}
 			return false, fmt.Sprintf("%s gives no MX: %v", ns, err)
 		}
 		if missing := missingMX(records, want); missing != "" {
 			return false, fmt.Sprintf("%s does not list %s yet", ns, missing)
 		}
+		answered++
+	}
+	if answered == 0 {
+		return false, fmt.Sprintf("none of its nameservers could be reached (%s)", unreachable)
 	}
 	return true, ""
+}
+
+// nsUnreachable reports whether a lookup failed because the nameserver
+// could not be reached (timeout, unreachable, refused connection), as
+// opposed to an answer without the records.
+func nsUnreachable(err error) bool {
+	var de *net.DNSError
+	if errors.As(err, &de) && (de.IsTimeout || de.IsNotFound) {
+		return de.IsTimeout
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "unreachable") || strings.Contains(msg, "connection refused")
 }
 
 // missingMX is the first of the wanted MX hosts that records lacks, or "".

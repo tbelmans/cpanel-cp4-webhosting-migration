@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -41,5 +42,22 @@ func TestRouteGrace(t *testing.T) {
 	sw.Snapshot = []byte(`[{"type":"MX","name":"","content":"mail.x.be.","priority":0,"ttl":14400},{"type":"A","name":"mail","content":"1.2.3.4","ttl":86400}]`)
 	if g := routeGrace(sw); g != 4*time.Hour {
 		t.Fatalf("cPanel snapshot: %s", g)
+	}
+}
+
+func TestNSUnreachable(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&net.DNSError{Err: "i/o timeout", Name: "x.be", IsTimeout: true}, true},
+		{errors.New("lookup x.be on 127.0.0.53:53: read udp 185.59.17.33:36712->185.59.17.215:53: i/o timeout"), true},
+		{errors.New("dial tcp 185.59.17.215:53: connect: no route to host (host unreachable)"), true},
+		{&net.DNSError{Err: "no such host", Name: "x.be", IsNotFound: true}, false},
+		{errors.New("server misbehaving"), false},
+	} {
+		if got := nsUnreachable(c.err); got != c.want {
+			t.Errorf("%v: got %v, want %v", c.err, got, c.want)
+		}
 	}
 }
