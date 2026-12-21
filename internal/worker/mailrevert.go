@@ -157,13 +157,17 @@ func (w *Worker) RevertMail(ctx context.Context, id int, notify bool) error {
 		restored := false
 		switch {
 		case sw.XeniusDNS && len(sw.Snapshot) > 0:
-			if err := w.restoreMailRecords(ctx, sw); err != nil {
+			if err := w.restoreMailRecords(ctx, src, sw); err != nil {
 				problems = append(problems, fmt.Sprintf("%s: %v", sw.Domain, err))
 				continue
 			}
 			restored = true
 			lg.Info("mail records of %s put back as they were before the switch", sw.Domain)
-			// The website may have moved to CP4 since the switch.
+			// The website may have moved to CP4 since the switch (a zone on
+			// the cPanel DNS cluster was put back whole: nothing to keep).
+			if sw.CPanelDNS {
+				break
+			}
 			if err := w.keepMailAfterUndo(ctx, job, w.cpanelAddrs(ctx, src, job.SourceServer), sw.Domain, lg); err != nil {
 				problems = append(problems, fmt.Sprintf("%s: %v", sw.Domain, err))
 			}

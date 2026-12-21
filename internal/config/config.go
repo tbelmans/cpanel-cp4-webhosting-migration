@@ -202,6 +202,11 @@ type Migration struct {
 	// nameservers are in XeniusNameservers, or all of them if it has fewer.
 	// Default 2.
 	XeniusNSMin int `json:"xenius_ns_min"`
+	// CPanelNameservers are the cPanel servers' DNS cluster (default
+	// ns2.hostedby.be, ns3.hostedby.eu, ns4.hostedby.eu). It serves the
+	// zones of the cPanel servers, not CP4's: a mail domain delegated to it
+	// is switched in its zone on the account's cPanel server.
+	CPanelNameservers []string `json:"cpanel_nameservers"`
 	// Resolvers are queried for NS records (default 1.1.1.1:53, 8.8.8.8:53).
 	Resolvers []string `json:"resolvers"`
 	// DNSWatchInterval is how often the accounts that wait for the customer
@@ -383,6 +388,12 @@ func Load(path string) (*Config, error) {
 	case "-":
 		m.OrganisationRole = ""
 	}
+	if len(m.CPanelNameservers) == 0 {
+		m.CPanelNameservers = []string{"ns2.hostedby.be", "ns3.hostedby.eu", "ns4.hostedby.eu"}
+	}
+	for i, ns := range m.CPanelNameservers {
+		m.CPanelNameservers[i] = NormalizeHost(ns)
+	}
 	if len(m.Resolvers) == 0 {
 		m.Resolvers = []string{"1.1.1.1:53", "8.8.8.8:53"}
 	}
@@ -545,6 +556,23 @@ type MailDNS struct {
 	ClientHost string `json:"client_host"`
 	// WebmailURL is shown to customers (default https://webmail.xenius.be).
 	WebmailURL string `json:"webmail_url"`
+	// SwitchGap is the least time between the switches of two accounts
+	// (default "2m"). The next switch also waits until the Xenius
+	// nameservers serve the new MX of the switches before it.
+	SwitchGap string `json:"switch_gap"`
+}
+
+// Gap is SwitchGap as a duration: 2 minutes when unset or invalid, none
+// for "0".
+func (m MailDNS) Gap() time.Duration {
+	if m.SwitchGap == "" {
+		return 2 * time.Minute
+	}
+	d, err := time.ParseDuration(m.SwitchGap)
+	if err != nil || d < 0 {
+		return 2 * time.Minute
+	}
+	return d
 }
 
 // MailProxy is Xenius' mail proxy: it answers for mail.<domain> with a

@@ -80,9 +80,14 @@ type MailMove struct {
 
 // MailSwitch is the switch of one mail domain.
 type MailSwitch struct {
-	JobID       int      `json:"jobId"`
-	Domain      string   `json:"domain"`
-	XeniusDNS   bool     `json:"xeniusDns"`
+	JobID     int    `json:"jobId"`
+	Domain    string `json:"domain"`
+	XeniusDNS bool   `json:"xeniusDns"`
+	// CPanelDNS: the domain's nameservers are the cPanel servers' DNS
+	// cluster (migration.cpanel_nameservers), fed by the zone on the
+	// account's cPanel server. The switch then edits that zone instead of
+	// the CP4 one (XeniusDNS is set too: Xenius switches it).
+	CPanelDNS   bool     `json:"cpanelDns"`
 	Nameservers []string `json:"nameservers"`
 	// CP4Records are the mail records CP4 published for the domain when it
 	// was linked to its mailgroup (and that were put back then): what the
@@ -325,7 +330,7 @@ func (s *Store) MailSwitches(jobID int) ([]MailSwitch, error) {
 	rows, err := s.db.Query(`SELECT job_id, domain, xenius_dns, nameservers, COALESCE(cp4_records_json, ''), COALESCE(snapshot_json, ''),
 			routing_before, switched_at, mx_seen_at, undone_at, catchups_done, copied_before, COALESCE(note, ''),
 			routed_at, stopped_at, moved_mail_at, mx_state, mx_checked_at, ns_checked_at, spf_mail_at, proxy_at, proxy_note,
-			back_copies, back_copy_at, back_note, mx_back_at
+			back_copies, back_copy_at, back_note, mx_back_at, cpanel_dns
 		FROM migration_mail_switch WHERE job_id = ? ORDER BY domain`, jobID)
 	if err != nil {
 		return nil, err
@@ -338,7 +343,7 @@ func (s *Store) MailSwitches(jobID int) ([]MailSwitch, error) {
 		var sw, seen, undone, before, routed, stopped, moved, mxAt, nsAt, spfAt, proxyAt, backAt, mxBack sql.NullTime
 		if err := rows.Scan(&m.JobID, &m.Domain, &m.XeniusDNS, &ns, &rec, &snap, &m.RoutingBefore, &sw, &seen, &undone, &m.CatchUps, &before, &m.Note,
 			&routed, &stopped, &moved, &m.MXState, &mxAt, &nsAt, &spfAt, &proxyAt, &m.ProxyNote,
-			&m.BackCopies, &backAt, &m.BackNote, &mxBack); err != nil {
+			&m.BackCopies, &backAt, &m.BackNote, &mxBack, &m.CPanelDNS); err != nil {
 			return nil, err
 		}
 		m.ProxyAt, m.BackCopyAt, m.MXBackAt = timePtr(proxyAt), timePtr(backAt), timePtr(mxBack)
@@ -355,6 +360,43 @@ func (s *Store) MailSwitches(jobID int) ([]MailSwitch, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// SwitchesNotRouted are the Xenius-DNS domains switched since since whose
+// cPanel routing is not set to remote yet: the worker sets it once the
+// Xenius nameservers serve the new MX, so these are the switches CP4 may
+// not have published yet. Stopped and undone ones are left out.
+func (s *Store) SwitchesNotRouted(since time.Time) ([]MailSwitch, error) {
+	rows, err := s.db.Query(`SELECT job_id, domain, nameservers, switched_at FROM migration_mail_switch
+		WHERE xenius_dns = 1 AND switched_at IS NOT NULL AND switched_at >= ? AND routed_at IS NULL
+			AND stopped_at IS NULL AND undone_at IS NULL
+		ORDER BY switched_at`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MailSwitch{}
+	for rows.Next() {
+		var m MailSwitch
+		var ns string
+		var sw sql.NullTime
+		if err := rows.Scan(&m.JobID, &m.Domain, &ns, &sw); err != nil {
+			return nil, err
+		}
+		m.XeniusDNS, m.SwitchedAt, m.Nameservers = true, timePtr(sw), splitList(ns)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// LastXeniusSwitch is when a Xenius-DNS domain was last switched, or nil.
+func (s *Store) LastXeniusSwitch() (*time.Time, error) {
+	var t sql.NullTime
+	err := s.db.QueryRow(`SELECT MAX(switched_at) FROM migration_mail_switch WHERE xenius_dns = 1`).Scan(&t)
+	if err != nil {
+		return nil, err
+	}
+	return timePtr(t), nil
 }
 
 func splitList(s string) []string {
@@ -379,8 +421,8 @@ func (s *Store) SaveMailSwitch(m MailSwitch) error {
 	_, err := s.db.Exec(`INSERT INTO migration_mail_switch (job_id, domain, xenius_dns, nameservers, cp4_records_json, snapshot_json, routing_before,
 			switched_at, mx_seen_at, undone_at, catchups_done, copied_before, note,
 			routed_at, stopped_at, moved_mail_at, mx_state, mx_checked_at, ns_checked_at, spf_mail_at, proxy_at, proxy_note,
-			back_copies, back_copy_at, back_note, mx_back_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			back_copies, back_copy_at, back_note, mx_back_at, cpanel_dns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE xenius_dns = VALUES(xenius_dns), nameservers = VALUES(nameservers),
 			cp4_records_json = COALESCE(VALUES(cp4_records_json), cp4_records_json), snapshot_json = VALUES(snapshot_json),
 			routing_before = VALUES(routing_before), switched_at = VALUES(switched_at), mx_seen_at = VALUES(mx_seen_at),
@@ -388,12 +430,13 @@ func (s *Store) SaveMailSwitch(m MailSwitch) error {
 			routed_at = VALUES(routed_at), stopped_at = VALUES(stopped_at), moved_mail_at = VALUES(moved_mail_at), mx_state = VALUES(mx_state),
 			mx_checked_at = VALUES(mx_checked_at), ns_checked_at = VALUES(ns_checked_at), spf_mail_at = VALUES(spf_mail_at),
 			proxy_at = VALUES(proxy_at), proxy_note = VALUES(proxy_note),
-			back_copies = VALUES(back_copies), back_copy_at = VALUES(back_copy_at), back_note = VALUES(back_note), mx_back_at = VALUES(mx_back_at)`,
+			back_copies = VALUES(back_copies), back_copy_at = VALUES(back_copy_at), back_note = VALUES(back_note), mx_back_at = VALUES(mx_back_at),
+			cpanel_dns = VALUES(cpanel_dns)`,
 		m.JobID, clip(m.Domain, 255), m.XeniusDNS, clip(strings.Join(m.Nameservers, ","), 255), rec, snap, m.RoutingBefore,
 		nullTime(m.SwitchedAt), nullTime(m.MXSeenAt), nullTime(m.UndoneAt), m.CatchUps, nullTime(m.CopiedBefore), nullStr(m.Note),
 		nullTime(m.RoutedAt), nullTime(m.StoppedAt), nullTime(m.MovedMailAt), clip(m.MXState, 16), nullTime(m.MXCheckedAt), nullTime(m.NSCheckedAt), nullTime(m.SPFMailAt),
 		nullTime(m.ProxyAt), clip(m.ProxyNote, 500),
-		m.BackCopies, nullTime(m.BackCopyAt), clip(m.BackNote, 500), nullTime(m.MXBackAt))
+		m.BackCopies, nullTime(m.BackCopyAt), clip(m.BackNote, 500), nullTime(m.MXBackAt), m.CPanelDNS)
 	return err
 }
 

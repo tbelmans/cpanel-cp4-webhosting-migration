@@ -545,6 +545,7 @@ func Open(db *sql.DB) (*Store, error) {
 		{"migration_mail_switch", "proxy_at", "ADD COLUMN proxy_at DATETIME NULL"},
 		{"migration_mail_switch", "proxy_note", "ADD COLUMN proxy_note VARCHAR(500) NOT NULL DEFAULT ''"},
 		{"migration_mail_switch", "back_copies", "ADD COLUMN back_copies INT NOT NULL DEFAULT 0"},
+		{"migration_mail_switch", "cpanel_dns", "ADD COLUMN cpanel_dns TINYINT(1) NOT NULL DEFAULT 0"},
 		{"migration_mail_switch", "back_copy_at", "ADD COLUMN back_copy_at DATETIME NULL"},
 		{"migration_mail_switch", "back_note", "ADD COLUMN back_note VARCHAR(500) NOT NULL DEFAULT ''"},
 		{"migration_mail_switch", "mx_back_at", "ADD COLUMN mx_back_at DATETIME NULL"},

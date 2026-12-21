@@ -119,6 +119,10 @@ func (w *Worker) stepMailMove(ctx context.Context, job *store.Job, now time.Time
 			w.waitMove(job, mv, why, lg)
 			return
 		}
+		if why := w.switchGate(ctx, now); why != "" {
+			w.waitMove(job, mv, why, lg)
+			return
+		}
 		w.startSwitch(ctx, job, mv, now, lg)
 	case store.MoveWaitingDNS, store.MoveCatchingUp:
 		w.followSwitch(ctx, job, mv, now, lg)
@@ -292,8 +296,12 @@ func (w *Worker) mailSwitches(ctx context.Context, job *store.Job) ([]store.Mail
 			if err != nil {
 				return nil, fmt.Errorf("nameservers of %s: %v", d, err)
 			}
-			sw.XeniusDNS, sw.Nameservers = r.IsXenius, r.Nameservers
-			if sw.XeniusDNS {
+			sw.XeniusDNS, sw.Nameservers, sw.CPanelDNS = r.IsXenius, r.Nameservers, false
+			if !sw.XeniusDNS && dnscheck.Classify(r.Nameservers, w.cfg.Migration.CPanelNameservers, w.cfg.Migration.XeniusNSMin).IsXenius {
+				// On the cPanel servers' DNS cluster: its zone is on the
+				// account's cPanel server, which Xenius edits too.
+				sw.XeniusDNS, sw.CPanelDNS = true, true
+			} else if sw.XeniusDNS {
 				// Only a zone CP4 serves can be switched from here: one
 				// added for its mail only, or a legacy zone, is the
 				// customer's (or an operator's) to change.
@@ -614,14 +622,11 @@ func webmailHost(u string) string {
 // switchMailDNS points a Xenius-DNS domain's mail at CP4: snapshot,
 // records, cPanel's routing.
 func (w *Worker) switchMailDNS(ctx context.Context, job *store.Job, src remote.Host, sw *store.MailSwitch, lg mailLog) error {
-	zone, sub, err := w.findZone(ctx, sw.Domain)
+	zone, err := w.mailZoneOf(ctx, src, sw)
 	if err != nil {
 		return err
 	}
-	if sub != "" {
-		return fmt.Errorf("%s is not a zone of its own in CP4", sw.Domain)
-	}
-	current, err := w.cp4.Records(ctx, zone.ID)
+	current, err := zone.records(ctx)
 	if err != nil {
 		return err
 	}
@@ -653,27 +658,28 @@ func (w *Worker) switchMailDNS(ctx context.Context, job *store.Job, src remote.H
 	}
 	del, upd, add := planMailRecords(w.cfg.Migration.MailDNS, current, published, merged.Record, w.proxyHost())
 	for _, r := range del {
-		if err := w.cp4.DeleteRecord(ctx, zone.ID, r.ID); err != nil {
+		if err := zone.remove(ctx, r); err != nil {
 			return fmt.Errorf("remove %s: %w", describeRecord(r), err)
 		}
 	}
 	for _, r := range upd {
-		if err := w.cp4.UpdateRecord(ctx, zone.ID, r); err != nil {
+		if err := zone.update(ctx, r); err != nil {
 			return fmt.Errorf("update %s: %w", describeRecord(r), err)
 		}
 	}
 	for _, r := range add {
-		if err := w.cp4.CreateRecord(ctx, zone.ID, r); err != nil {
+		if err := zone.create(ctx, r); err != nil {
 			return fmt.Errorf("add %s: %w", describeRecord(r), err)
 		}
 	}
-	lg.Info("mail records of %s switched to CP4: %d removed, %d changed, %d added (SPF: %s)", sw.Domain, len(del), len(upd), len(add), merged.Record)
-	t := time.Now()
-	if err := w.routeRemote(ctx, job, src, sw, lg); err != nil {
-		lg.Warn("%s: %v (tried again every 5 minutes)", sw.Domain, err) // ensureRouted
-	} else {
-		sw.RoutedAt = &t
+	where := "CP4 zone"
+	if sw.CPanelDNS {
+		where = "zone on " + job.SourceServer + " (cPanel DNS cluster)"
 	}
+	lg.Info("mail records of %s switched to CP4 in its %s: %d removed, %d changed, %d added (SPF: %s)", sw.Domain, where, len(del), len(upd), len(add), merged.Record)
+	// cPanel's routing changes once the Xenius nameservers serve the new
+	// MX (ensureRouted): until then mail still arrives on cPanel.
+	t := time.Now()
 	sw.SwitchedAt, sw.Note, sw.UndoneAt = &t, "", nil
 	if mv, err := w.st.GetMailMove(job.ID); err == nil {
 		sw.CopiedBefore = mv.LastCopyAt
@@ -744,16 +750,16 @@ func (w *Worker) mailMXAddrs(ctx context.Context) []string {
 
 // restoreMailRecords makes the records the switch owns what they were in
 // the snapshot.
-func (w *Worker) restoreMailRecords(ctx context.Context, sw *store.MailSwitch) error {
+func (w *Worker) restoreMailRecords(ctx context.Context, src remote.Host, sw *store.MailSwitch) error {
 	var snap []cp4.Record
 	if err := json.Unmarshal(sw.Snapshot, &snap); err != nil {
 		return err
 	}
-	zone, _, err := w.findZone(ctx, sw.Domain)
+	zone, err := w.mailZoneOf(ctx, src, sw)
 	if err != nil {
 		return err
 	}
-	current, err := w.cp4.Records(ctx, zone.ID)
+	current, err := zone.records(ctx)
 	if err != nil {
 		return err
 	}
@@ -765,13 +771,12 @@ func (w *Worker) restoreMailRecords(ctx context.Context, sw *store.MailSwitch) e
 	}
 	added, removed := diffRecords(snap, owned)
 	for _, r := range added {
-		if err := w.cp4.DeleteRecord(ctx, zone.ID, r.ID); err != nil {
+		if err := zone.remove(ctx, r); err != nil {
 			return fmt.Errorf("remove %s: %w", describeRecord(r), err)
 		}
 	}
 	for _, r := range removed {
-		r.ID = 0
-		if err := w.cp4.CreateRecord(ctx, zone.ID, r); err != nil {
+		if err := zone.create(ctx, r); err != nil {
 			return fmt.Errorf("put back %s: %w", describeRecord(r), err)
 		}
 	}

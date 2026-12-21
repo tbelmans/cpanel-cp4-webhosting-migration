@@ -199,10 +199,31 @@ func tryDue(key string, now time.Time, every time.Duration) bool {
 }
 
 // ensureRouted makes cPanel deliver a switched domain's mail to its MX,
-// trying again every few minutes until it works.
+// trying again every few minutes until it works. A domain on Xenius DNS
+// waits until every Xenius nameserver serves its new MX: before that its
+// mail still arrives on cPanel, which would refuse it as a relay.
 func (w *Worker) ensureRouted(ctx context.Context, job *store.Job, src remote.Host, sw *store.MailSwitch, now time.Time, lg mailLog) (alert string) {
 	if sw.RoutedAt != nil || sw.SwitchedAt == nil {
 		return ""
+	}
+	if sw.XeniusDNS {
+		if ok, why := w.mxServed(ctx, sw.Domain, sw.Nameservers); !ok {
+			if now.Sub(*sw.SwitchedAt) >= routeAlertAfter {
+				return fmt.Sprintf("the Xenius nameservers do not serve the new MX of %s yet, %s after its switch (%s): cPanel keeps its mail meanwhile and the catch-ups copy it",
+					sw.Domain, now.Sub(*sw.SwitchedAt).Round(time.Minute), why)
+			}
+			return ""
+		}
+		// Resolvers may still hand out the old MX for its TTL: cPanel keeps
+		// accepting the domain's mail until that has run out.
+		first, seen := servedSince.LoadOrStore(fmt.Sprintf("%d:%s", job.ID, sw.Domain), now)
+		if !seen {
+			lg.Info("the nameservers of %s serve its new MX, %s after its switch: cPanel delivers it remotely in %s, once the old MX has expired in resolvers",
+				sw.Domain, now.Sub(*sw.SwitchedAt).Round(time.Minute), routeGrace(sw))
+		}
+		if now.Sub(first.(time.Time)) < routeGrace(sw) {
+			return ""
+		}
 	}
 	if tryDue(fmt.Sprintf("%d:route:%s", job.ID, sw.Domain), now, 5*time.Minute) {
 		if err := w.routeRemote(ctx, job, src, sw, lg); err != nil {
