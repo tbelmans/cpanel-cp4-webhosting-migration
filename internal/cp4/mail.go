@@ -352,3 +352,49 @@ func (c *Client) MailServerHost(ctx context.Context, ref *SystemRef) (string, er
 	}
 	return strings.ToLower(strings.TrimSuffix(h, ".")), nil
 }
+
+// MailboxBillingLine is one line of a mailgroup's billable item: one per
+// mailbox, its description ending in the mailbox's address or login.
+type MailboxBillingLine struct {
+	ID           int             `json:"id"`
+	Description  string          `json:"description"`
+	Price        json.RawMessage `json:"price"` // null: the product's list price
+	DtExpires    int64           `json:"dtExpires"`
+	ProductPrice struct {
+		Period int `json:"period"`
+	} `json:"productPrice"`
+}
+
+// ListPrice reports whether the line is at the product's list price (no
+// price of its own set).
+func (l MailboxBillingLine) ListPrice() bool {
+	p := strings.TrimSpace(string(l.Price))
+	return p == "" || p == "null"
+}
+
+// MailgroupBilling reads the lines of a mailgroup's billable item.
+//
+//	GET /mailgroups/{id}/billableitem
+func (c *Client) MailgroupBilling(ctx context.Context, mailgroupID int) ([]MailboxBillingLine, error) {
+	var resp struct {
+		Billableitem struct {
+			Details []MailboxBillingLine `json:"details"`
+		} `json:"billableitem"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/mailgroups/%d/billableitem", mailgroupID), nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Billableitem.Details, nil
+}
+
+// SetMailgroupLineFree gives a line of a mailgroup's billable item price 0,
+// keeping its period and paid-until date. CP4 has no "do not invoice"
+// switch; a price of its own on the line is what it takes (tried on
+// staging, 2026-12-21: the item's price drops to 0, autoRenew stays on).
+// Price "" puts the list price back.
+//
+//	PATCH /mailgroups/{id}/billableitem/details/{detail} {"period", "price": "0", "dtExpires"}
+func (c *Client) SetMailgroupLineFree(ctx context.Context, mailgroupID int, l MailboxBillingLine) error {
+	body := map[string]any{"period": l.ProductPrice.Period, "price": "0", "dtExpires": l.DtExpires}
+	return c.do(ctx, http.MethodPatch, fmt.Sprintf("/mailgroups/%d/billableitem/details/%d", mailgroupID, l.ID), body, nil)
+}

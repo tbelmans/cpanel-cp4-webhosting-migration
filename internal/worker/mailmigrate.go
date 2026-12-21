@@ -543,6 +543,7 @@ func (w *Worker) ensureMailbox(ctx context.Context, r *mailRun, b *store.Mailbox
 		return &mb, nil
 	}
 	var mb *cp4.Mailbox
+	created := false
 	if b.CP4MailboxID != 0 && b.CP4MailgroupID == mg {
 		got, err := w.cp4.GetMailbox(ctx, mg, b.CP4MailboxID)
 		if err != nil && !cp4.IsNotFound(err) {
@@ -567,6 +568,7 @@ func (w *Worker) ensureMailbox(ctx context.Context, r *mailRun, b *store.Mailbox
 		b.CP4MailgroupID, b.CP4MailboxID, b.CP4Status, b.Status = mg, mb.ID, mb.Status, store.ItemPending
 		r.saveB(b)
 		r.lg.Info("mailbox %s created in mailgroup %d (id %d); waiting for CP4", b.Address, mg, mb.ID)
+		created = true
 	}
 	ready, err := w.cp4.WaitMailbox(ctx, mg, mb.ID, mailboxReady)
 	if err != nil {
@@ -587,6 +589,9 @@ func (w *Worker) ensureMailbox(ctx context.Context, r *mailRun, b *store.Mailbox
 		}
 	}
 	r.lg.Info("mailbox %s ready: login %s", b.Address, ready.Username)
+	if created && !w.cfg.Migration.BillNewMailboxes {
+		w.mailboxFree(ctx, mg, *ready, b.Address, r.lg)
+	}
 	byAddr[b.Address] = *ready
 	return ready, nil
 }
@@ -1045,4 +1050,41 @@ func writeSecretFile(path, content string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// mailboxFree gives the billing line of a mailbox the migration just
+// created price 0 (migration.bill_new_mailboxes off). Only a line still at
+// the list price is changed, so a price someone set stays. A failure does
+// not hold the mailbox back: it is logged for an operator to set by hand.
+func (w *Worker) mailboxFree(ctx context.Context, mg int, mb cp4.Mailbox, address string, lg mailLog) {
+	lines, err := w.cp4.MailgroupBilling(ctx, mg)
+	if err != nil {
+		lg.Warn("mailbox %s: its billing could not be read (%v): set its price to 0 in CP4 by hand", address, err)
+		return
+	}
+	line, ok := mailboxLine(lines, mb.Username, address)
+	if !ok {
+		lg.Warn("mailbox %s: no line for it in the billing of mailgroup %d: set its price to 0 in CP4 by hand", address, mg)
+		return
+	}
+	if !line.ListPrice() {
+		return
+	}
+	if err := w.cp4.SetMailgroupLineFree(ctx, mg, line); err != nil {
+		lg.Warn("mailbox %s: its price could not be set to 0 (%v): set it in CP4 by hand", address, err)
+		return
+	}
+	lg.Info("mailbox %s is not billed: price 0 on its line in mailgroup %d", address, mg)
+}
+
+// mailboxLine finds a mailbox's line in its mailgroup's billing: its
+// description ends in the mailbox's address or its login.
+func mailboxLine(lines []cp4.MailboxBillingLine, username, address string) (cp4.MailboxBillingLine, bool) {
+	for _, l := range lines {
+		d := strings.ToLower(strings.TrimSpace(l.Description))
+		if (address != "" && strings.HasSuffix(d, " "+strings.ToLower(address))) || (username != "" && strings.HasSuffix(d, " "+strings.ToLower(username))) {
+			return l, true
+		}
+	}
+	return cp4.MailboxBillingLine{}, false
 }

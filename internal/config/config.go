@@ -207,6 +207,11 @@ type Migration struct {
 	// zones of the cPanel servers, not CP4's: a mail domain delegated to it
 	// is switched in its zone on the account's cPanel server.
 	CPanelNameservers []string `json:"cpanel_nameservers"`
+	// BillNewMailboxes leaves the mailboxes the mail migration creates at
+	// CP4's list price. Off (the default), each new mailbox's line in its
+	// mailgroup's billable item gets price 0 right after it is created.
+	// Mailboxes made before are never changed.
+	BillNewMailboxes bool `json:"bill_new_mailboxes"`
 	// Resolvers are queried for NS records (default 1.1.1.1:53, 8.8.8.8:53).
 	Resolvers []string `json:"resolvers"`
 	// DNSWatchInterval is how often the accounts that wait for the customer
