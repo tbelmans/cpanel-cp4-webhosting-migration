@@ -15,7 +15,8 @@ import (
 // wait for the customer to change DNS (DNS_MANUAL_REQUIRED), until ctx is
 // done. Customers are told they need not report back, so nobody else
 // would notice the change — and without a certificate the site then shows
-// a certificate warning on CP4.
+// a certificate warning on CP4. Each round also checks that the mail of the
+// migrated accounts can still be delivered (maildeliver.go).
 func (w *Worker) WatchDNS(ctx context.Context) {
 	every := w.cfg.DNSWatchInterval()
 	if every <= 0 {
@@ -26,6 +27,7 @@ func (w *Worker) WatchDNS(ctx context.Context) {
 	for {
 		w.checkManualDNS(ctx)
 		w.retryHTTPS(ctx)
+		w.checkMailDelivery(ctx)
 		select {
 		case <-ctx.Done():
 			return
